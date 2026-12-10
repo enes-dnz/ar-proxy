@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -133,9 +132,138 @@ func fakeDrone(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// Uçtan uca P1: sahte drone -> proxy(rtcrelay) -> sahte RALPH. Video RTP aynen geçmeli,
-// SEI damgası (seq, ts_mono_ns) uçtan uca özdeş kalmalı.
-func TestRelayEndToEndSEIIdentical(t *testing.T) {
+// ralphClient gerçek RALPH'ın (CameraServiceSignalingChannel + WebRtcClient) davranışını taklit eder:
+// offerer'dır; drone'dan "status streaming=true && !restarting" görmeden offer GÖNDERMEZ;
+// reconnect'te yeni PeerConnection ile aynı WebSocket üzerinden YENİDEN offer verir.
+type ralphClient struct {
+	t      *testing.T
+	ws     *safeWS
+	c      *websocket.Conn
+	api    *webrtc.API
+	stamps chan sei.Stamp
+
+	mu      sync.Mutex
+	pc      *webrtc.PeerConnection
+	offered bool
+}
+
+func newRalph(t *testing.T, proxyURL string) *ralphClient {
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxyURL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ralphClient{t: t, ws: &safeWS{c: c}, c: c, api: newAPI(t), stamps: make(chan sei.Stamp, 256)}
+	t.Cleanup(func() {
+		c.Close()
+		r.mu.Lock()
+		if r.pc != nil {
+			r.pc.Close()
+		}
+		r.mu.Unlock()
+	})
+	go r.readLoop()
+	return r
+}
+
+func (r *ralphClient) offer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pc != nil {
+		r.pc.Close()
+	}
+	pc, _ := r.api.NewPeerConnection(webrtc.Configuration{})
+	r.pc = pc
+	pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			r.ws.send("candidate", candMsg(c))
+		}
+	})
+	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		var pk codecs.H264Packet
+		var au []byte
+		for {
+			p, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			if out, err := pk.Unmarshal(p.Payload); err == nil {
+				au = append(au, out...)
+			}
+			if p.Marker {
+				if st, ok := sei.Parse(au); ok {
+					select {
+					case r.stamps <- st:
+					default:
+					}
+				}
+				au = nil
+			}
+		}
+	})
+	off, _ := pc.CreateOffer(nil)
+	pc.SetLocalDescription(off)
+	r.ws.send("offer", map[string]any{"sdp": off.SDP})
+}
+
+func (r *ralphClient) readLoop() {
+	signalled := false
+	for {
+		var e wsEnv
+		if err := r.c.ReadJSON(&e); err != nil {
+			return
+		}
+		switch e.Type {
+		case "status":
+			var st struct{ Streaming, Restarting bool }
+			json.Unmarshal(e.Data, &st)
+			if st.Streaming && !st.Restarting && !signalled {
+				signalled = true
+				r.offer() // onOpen() -> maybeStartNegotiation()
+			} else if !(st.Streaming && !st.Restarting) {
+				signalled = false
+			}
+		case "answer":
+			var d struct{ SDP string }
+			json.Unmarshal(e.Data, &d)
+			r.mu.Lock()
+			pc := r.pc
+			r.mu.Unlock()
+			if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: d.SDP}); err != nil {
+				r.t.Errorf("ralph answer: %v", err)
+			}
+		case "candidate":
+			r.mu.Lock()
+			pc := r.pc
+			r.mu.Unlock()
+			if pc != nil {
+				addCand(pc, e.Data)
+			}
+		}
+	}
+}
+
+func (r *ralphClient) expectFrames(n int) {
+	r.t.Helper()
+	deadline := time.After(15 * time.Second)
+	// kuyruktaki eski kareleri at, yeni akıştan say
+	for len(r.stamps) > 0 {
+		<-r.stamps
+	}
+	for got := 0; got < n; {
+		select {
+		case st := <-r.stamps:
+			if st.TsMonoNs != tsFor(st.Seq) || st.Kind != 0 {
+				r.t.Fatalf("SEI değişti: %+v", st)
+			}
+			got++
+		case <-deadline:
+			r.t.Fatalf("RALPH %d/%d kare aldı (bağlantı/akış kurulamadı)", got, n)
+		}
+	}
+}
+
+func newProxy(t *testing.T) *httptest.Server {
 	drone := fakeDrone(t)
 	rl := &camws.Relay{
 		Drone: strings.TrimPrefix(drone.URL, "http://"),
@@ -148,85 +276,21 @@ func TestRelayEndToEndSEIIdentical(t *testing.T) {
 		},
 	}
 	px := httptest.NewServer(rl)
-	defer px.Close()
+	t.Cleanup(px.Close)
+	return px
+}
 
-	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(px.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	ws := &safeWS{c: c}
+// Uçtan uca P1: sahte drone -> proxy(rtcrelay) -> gerçekçi sahte RALPH. Video RTP aynen geçmeli,
+// SEI damgası (seq, ts_mono_ns) uçtan uca özdeş kalmalı.
+func TestRelayEndToEndSEIIdentical(t *testing.T) {
+	r := newRalph(t, newProxy(t).URL)
+	r.expectFrames(5)
+}
 
-	api := newAPI(t)
-	pc, _ := api.NewPeerConnection(webrtc.Configuration{})
-	defer pc.Close()
-	pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil {
-			ws.send("candidate", candMsg(c))
-		}
-	})
-
-	stamps := make(chan sei.Stamp, 64)
-	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		var pk codecs.H264Packet
-		var au []byte
-		for {
-			p, _, err := tr.ReadRTP()
-			if err != nil {
-				return
-			}
-			out, err := pk.Unmarshal(p.Payload)
-			if err == nil {
-				au = append(au, out...)
-			}
-			if p.Marker {
-				if st, ok := sei.Parse(au); ok {
-					select {
-					case stamps <- st:
-					default:
-					}
-				}
-				au = nil
-			}
-		}
-	})
-	_ = rtp.Header{}
-
-	// RALPH offerer: offer gönder, answer gelince uygula (aday/status mesajlarını da işle)
-	off, _ := pc.CreateOffer(nil)
-	pc.SetLocalDescription(off)
-	ws.send("offer", map[string]any{"sdp": off.SDP})
-	go func() {
-		for {
-			var e wsEnv
-			if err := c.ReadJSON(&e); err != nil {
-				return
-			}
-			switch e.Type {
-			case "answer":
-				var d struct{ SDP string }
-				json.Unmarshal(e.Data, &d)
-				if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: d.SDP}); err != nil {
-					t.Errorf("ralph answer: %v", err)
-				}
-			case "candidate":
-				addCand(pc, e.Data)
-			}
-		}
-	}()
-
-	deadline := time.After(15 * time.Second)
-	got := 0
-	for got < 5 {
-		select {
-		case st := <-stamps:
-			if st.TsMonoNs != tsFor(st.Seq) || st.Kind != 0 {
-				t.Fatalf("SEI değişti: %+v", st)
-			}
-			got++
-		case <-deadline:
-			t.Fatalf("RALPH %d kare aldı (bağlantı/akış kurulamadı)", got)
-		}
-	}
+// RALPH reconnect'i: yeni status gelmeden, aynı WebSocket üzerinde yeni PeerConnection ile yeniden offer.
+func TestRelayRalphReOffer(t *testing.T) {
+	r := newRalph(t, newProxy(t).URL)
+	r.expectFrames(3)
+	r.offer()
+	r.expectFrames(3)
 }

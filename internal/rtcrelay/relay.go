@@ -135,13 +135,14 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 	case "status":
 		var s struct{ Streaming, Restarting bool }
 		_ = json.Unmarshal(e.Data, &s)
+		// RALPH (CameraServiceSignalingChannel) offer'ı ANCAK "streaming=true && !restarting" status'unu görünce
+		// gönderir; bu yüzden status HER ZAMAN aynen RALPH'a iletilir (tüketilmez). Drone ayağı paralel kurulur.
 		if s.Streaming && !s.Restarting {
-			// RALPH'a PROXY'nin durumu answerRalph'ta bildirilir (drone'unki değil): akış hazır olunca streaming=true.
 			go r.startDrone()
-			return true
+		} else {
+			r.closeDrone()
 		}
-		r.closeDrone()
-		return false // akış durdu/yeniden başlıyor: drone'un status'u RALPH'a aynen gitsin
+		return false
 	case "answer":
 		var d struct {
 			SDP string `json:"sdp"`
@@ -253,6 +254,11 @@ func (r *Relay) OnRalph(e camws.Envelope) bool {
 			SDP string `json:"sdp"`
 		}
 		_ = json.Unmarshal(e.Data, &d)
+		// Yeni offer = yeni PeerConnection (RALPH reconnect'te aynı WS üzerinden yeniden offer verir):
+		// eski adaylar atılır. Mesajlar sırayla işlendiği için yeni adaylar bundan SONRA gelir.
+		r.mu.Lock()
+		r.pendingR, r.ralphSet = nil, false
+		r.mu.Unlock()
 		go r.answerRalph(d.SDP)
 		return true
 	case "candidate":
@@ -289,6 +295,7 @@ func (r *Relay) answerRalph(sdp string) {
 
 	pc, err := r.api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
+		log.Printf("[rtc] ralph pc: %v", err)
 		return
 	}
 	gate := &candGate{send: r.Sig.SendToRalph}
@@ -299,6 +306,7 @@ func (r *Relay) answerRalph(sdp string) {
 	}
 	sender, err := pc.AddTrack(local)
 	if err != nil {
+		log.Printf("[rtc] ralph addtrack: %v", err)
 		return
 	}
 	go func() { // RALPH'tan RTCP: PLI/FIR'i drone'a ilet
@@ -321,7 +329,12 @@ func (r *Relay) answerRalph(sdp string) {
 		}
 	}()
 	ans, err := pc.CreateAnswer(nil)
-	if err != nil || pc.SetLocalDescription(ans) != nil {
+	if err != nil {
+		log.Printf("[rtc] ralph answer: %v", err)
+		return
+	}
+	if err := pc.SetLocalDescription(ans); err != nil {
+		log.Printf("[rtc] ralph setlocal: %v", err)
 		return
 	}
 	r.mu.Lock()
@@ -330,7 +343,6 @@ func (r *Relay) answerRalph(sdp string) {
 	r.pendingR = nil
 	r.mu.Unlock()
 	_ = r.Sig.SendToRalph(cs("answer", map[string]any{"sdp": ans.SDP}))
-	_ = r.Sig.SendToRalph(cs("status", map[string]any{"streaming": true, "restarting": false}))
 	gate.Open()
 	for _, c := range pend {
 		_ = pc.AddICECandidate(c)

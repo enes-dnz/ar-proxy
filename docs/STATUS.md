@@ -18,6 +18,18 @@ Araç görseli Unreal Engine ile üretilir.
 | Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **YOK** |
 | Pembe: ToF sanal engel | kapsam dışı (sonra) |
 
+## RALPH tarafından doğrulananlar (WebRtcClient / CameraServiceSignalingChannel / SeiTapVideoDecoderFactory / CameraService)
+- **Video yalnızca WebRTC'den** gelir (`StreamMedia` RALPH'ta kullanılmıyor) → `StreamMedia` yeniden yazımı gerekmez.
+- RALPH **offerer**, tek recvonly video transceiver'ı var. `/ws/ext` üzerinden `status{streaming:true,restarting:false}`
+  görmeden offer **göndermez**; stream durunca/restart olunca kapatıp status'u bekler. Bu yüzden proxy drone'un
+  `status` mesajlarını **aynen** iletmek zorunda (önceki sürüm tüketiyordu → RALPH hiç offer vermezdi; düzeltildi).
+- Reconnect'te RALPH yeni status beklemeden aynı WS üzerinden **yeni offer** verir → röle her offer'da yeni PeerConnection kurar (testli).
+- RALPH çözücüsü **donanım MediaCodec**; her access unit'ten MVC SEI `ts_mono_ns`'i okur ve bunu **`GetSyncData(ts_mono_ns)`**
+  ile drone'dan derinlik+poz çekmek için kullanır. Encode sonrası SEI'yi birebir geri yazmak ZORUNLU; gRPC aynen geçtiği için eşleşme sürer.
+- Derinlik ve poz **gerçek kameradan/ToF'tan** gelir → sanal araç derinlikte görünmez (pembe kısım gelene kadar).
+- `GrabFrame` / `TakeSnapshot` / kayıt (`StartRecording`) **gerçek kameradan** üretilir, araba içermez. RALPH `grabFrame()` çağırıyor;
+  bunu kullanan bir özellik varsa araç o görüntüde olmaz (gerekirse proxy bu RPC'leri kompozit kareden üretebilir).
+
 ## Sıradaki işler
 1. Gecikme ölçümü (RTP giriş/çıkış, `/status`).
 2. Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini.
