@@ -43,6 +43,15 @@ type Recorder struct {
 
 	videoDropped atomic.Uint64
 	eventDropped atomic.Uint64
+
+	// Kompozit (araçlı, yeniden encode edilmiş) video: video_ar.h264. İlk VideoAR çağrısında açılır;
+	// P1'de (worker yok) dosya hiç oluşmaz. Ham drone videosundan (video.h264) bağımsız kuyruk/yazıcıdır.
+	armu      sync.Mutex
+	arq       chan []byte
+	arf       *os.File
+	ardone    chan struct{}
+	arclosed  bool
+	arDropped atomic.Uint64
 }
 
 func Open(root string) (*Recorder, error) {
@@ -117,6 +126,61 @@ func (r *Recorder) videoLoop() {
 }
 
 func (r *Recorder) Dir() string { return r.dir }
+
+// VideoAR işlenmiş (SEI'li, araç çizilmiş) AU'yu video_ar.h264'e yazar. Asla bloklanmaz.
+func (r *Recorder) VideoAR(au []byte) {
+	if r == nil {
+		return
+	}
+	r.armu.Lock()
+	defer r.armu.Unlock()
+	if r.arclosed {
+		return
+	}
+	if r.arq == nil {
+		f, err := os.Create(filepath.Join(r.dir, "video_ar.h264"))
+		if err != nil {
+			r.arclosed = true
+			return
+		}
+		r.arf, r.arq, r.ardone = f, make(chan []byte, videoQueueLen), make(chan struct{})
+		go func(q chan []byte, f *os.File, done chan struct{}) {
+			defer close(done)
+			bw := bufio.NewWriterSize(f, 256<<10)
+			t := time.NewTicker(250 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case au, ok := <-q:
+					if !ok {
+						bw.Flush()
+						f.Sync()
+						return
+					}
+					bw.Write(au)
+				case <-t.C:
+					if bw.Buffered() > 0 {
+						bw.Flush()
+						f.Sync()
+					}
+				}
+			}
+		}(r.arq, r.arf, r.ardone)
+	}
+	select {
+	case r.arq <- au:
+	default:
+		r.arDropped.Add(1)
+	}
+}
+
+// VideoARDropped video_ar.h264 kuyruğu dolduğu için atılan AU sayısı.
+func (r *Recorder) VideoARDropped() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.arDropped.Load()
+}
 
 type line struct {
 	TWallNs  int64  `json:"t_wall_ns"` // UnixNano: drone saatiyle (Clock) hizalamak için
@@ -220,9 +284,21 @@ func (r *Recorder) Close() error {
 	close(r.vq)
 	r.vmu.Unlock()
 
+	r.armu.Lock()
+	r.arclosed = true
+	arq, ardone, arf := r.arq, r.ardone, r.arf
+	if arq != nil {
+		close(arq)
+	}
+	r.armu.Unlock()
+
 	close(r.stop)
 	<-r.fdone
 	<-r.vdone
+	if arq != nil {
+		<-ardone
+		arf.Close()
+	}
 	r.flushEvents()
 	r.evF.Close()
 	return r.vid.Close()

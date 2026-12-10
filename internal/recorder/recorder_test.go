@@ -116,3 +116,24 @@ func TestCloseRacesWithWriters(t *testing.T) {
 	close(done)
 	r.Close() // tekrar çağrı zararsız
 }
+
+func TestVideoARCreatedLazilyAndDrained(t *testing.T) {
+	r, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Dir(), "video_ar.h264")); err == nil {
+		t.Fatal("P1'de video_ar.h264 oluşmamalı")
+	}
+	for i := 0; i < 50; i++ {
+		r.VideoAR([]byte{byte(i)})
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(r.Dir(), "video_ar.h264"))
+	if err != nil || len(b) != 50 || b[49] != 49 {
+		t.Fatalf("video_ar.h264: %d bayt, %v", len(b), err)
+	}
+	r.VideoAR([]byte{1}) // kapandıktan sonra panik yok
+}
