@@ -95,12 +95,22 @@ func (r *Recorder) Event(kind string, data any) {
 // Command istemciden drone'a iletilen her gRPC mesajı (ham protobuf, base64). compressed=true ise
 // payload gRPC sıkıştırmalı gelmiştir ve çözülmeden kaydedilir. Çok büyük mesaj kesilir; truncated ile işaretlenir.
 func (r *Recorder) Command(path, session string, compressed bool, payload []byte) {
+	r.rpcEvent("cmd", path, session, compressed, payload)
+}
+
+// Response drone'dan istemciye dönen gRPC mesajı (örn. GetStreamQuality / GetStatus çıktısını görmek için).
+// Ham protobuf base64: `jq -r 'select(.kind=="resp")|.data.pb' events.jsonl | base64 -d | protoc --decode_raw`
+func (r *Recorder) Response(path, session string, compressed bool, payload []byte) {
+	r.rpcEvent("resp", path, session, compressed, payload)
+}
+
+func (r *Recorder) rpcEvent(kind, path, session string, compressed bool, payload []byte) {
 	const max = 1 << 20
 	n, trunc := len(payload), false
 	if n > max {
 		payload, trunc = payload[:max], true
 	}
-	r.Event("cmd", map[string]any{"path": path, "session": session, "compressed": compressed,
+	r.Event(kind, map[string]any{"path": path, "session": session, "compressed": compressed,
 		"len": n, "truncated": trunc, "pb": base64.StdEncoding.EncodeToString(payload)})
 }
 

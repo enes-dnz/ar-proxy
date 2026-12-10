@@ -81,3 +81,35 @@ func TestHTTP1RestPassthrough(t *testing.T) {
 		t.Fatal(string(b))
 	}
 }
+
+// Aşırı büyük çerçeve: tap izlemeyi bırakır ama veri AYNEN geçer, bellek birikmez.
+func TestFrameTapOversizePassesThrough(t *testing.T) {
+	hdr := []byte{0, 0xff, 0xff, 0xff, 0xff} // len = 4 GiB-1
+	body := append(hdr, bytes.Repeat([]byte{7}, 1000)...)
+	called := 0
+	ft := &frameTap{rc: io.NopCloser(bytes.NewReader(body)), on: func(byte, []byte) { called++ }}
+	got, err := io.ReadAll(ft)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("veri değişti: err=%v len=%d", err, len(got))
+	}
+	if called != 0 || !ft.dead || ft.buf.Len() != 0 {
+		t.Fatalf("called=%d dead=%v buf=%d", called, ft.dead, ft.buf.Len())
+	}
+}
+
+func TestFrameTapParsesNormalFrames(t *testing.T) {
+	var got [][]byte
+	in := append(frame([]byte("a")), frame([]byte("bcd"))...)
+	ft := &frameTap{rc: io.NopCloser(bytes.NewReader(in)), on: func(_ byte, b []byte) { got = append(got, b) }}
+	io.Copy(io.Discard, ft)
+	if len(got) != 2 || string(got[0]) != "a" || string(got[1]) != "bcd" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestMatchRecord(t *testing.T) {
+	p := &Proxy{RecordResponses: []string{"GetStatus", ""}}
+	if !p.matchRecord("/mvc.Camera/GetStatus") || p.matchRecord("/mvc.Camera/Other") {
+		t.Fatal("eşleşme yanlış")
+	}
+}

@@ -4,8 +4,8 @@
 // (answerer, sendonly). Video RTP paketleri aynen aktarılır; H.264 SEI akışın içinde olduğundan
 // seq/ts_mono_ns uçtan uca özdeş kalır. RALPH'tan gelen PLI drone'a iletilir.
 //
-// DERLENMEDİ/TEST EDİLMEDİ: sandbox'ta pion modülleri indirilemedi. Derle: go build -tags pion ./...
-// (önce: go get github.com/pion/webrtc/v4 github.com/pion/rtcp)
+// Derle/test: go build -tags pion ./... ; go test -tags pion ./...  (loopback uçtan uca testler var;
+// gerçek drone ile P1 kapısı hâlâ açık: docs/STATUS.md).
 package rtcrelay
 
 import (
@@ -15,6 +15,7 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
 	"sky/tools/ar-proxy/internal/camws"
@@ -33,9 +34,21 @@ type env struct {
 
 func cs(t string, d map[string]any) env { return env{"camera-service", t, d} }
 
+func (r *Relay) event(kind string, data any) {
+	if r.OnEvent != nil {
+		r.OnEvent(kind, data)
+	}
+}
+
 type Relay struct {
 	Sig       Signaler
 	DroneHost string // offer.data.host
+
+	// OnAU (opsiyonel): drone'dan gelen her tam H.264 access unit (Annex-B, SEI dahil) için çağrılır.
+	// RTP yine AYNEN iletilir; bu yalnızca kayıt/ölçüm içindir. Drone track goroutine'inden çağrılır.
+	OnAU func(au []byte)
+	// OnEvent (opsiyonel): tanılama olayları (codec/fmtp, SDP). kind: drone_track | sdp
+	OnEvent func(kind string, data any)
 
 	mu       sync.Mutex
 	api      *webrtc.API
@@ -44,6 +57,7 @@ type Relay struct {
 	local    *webrtc.TrackLocalStaticRTP
 	remote   *webrtc.TrackRemote
 	droneSet bool
+	starting bool // startDrone çalışıyor (tekrarlayan status'ler drone ayağını yeniden kurmasın)
 	pendingD []webrtc.ICECandidateInit
 	pendingR []webrtc.ICECandidateInit
 	ralphSet bool
@@ -138,7 +152,9 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 		// RALPH (CameraServiceSignalingChannel) offer'ı ANCAK "streaming=true && !restarting" status'unu görünce
 		// gönderir; bu yüzden status HER ZAMAN aynen RALPH'a iletilir (tüketilmez). Drone ayağı paralel kurulur.
 		if s.Streaming && !s.Restarting {
-			go r.startDrone()
+			// Drone status'u tekrar gönderebilir: zaten bağlı/bağlanıyorsa drone ayağı YENİDEN kurulmaz
+			// (aksi halde her status videoyu keser).
+			go r.ensureDrone()
 		} else {
 			r.closeDrone()
 		}
@@ -148,6 +164,7 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 			SDP string `json:"sdp"`
 		}
 		_ = json.Unmarshal(e.Data, &d)
+		r.event("sdp", map[string]any{"from": "drone_answer", "sdp": d.SDP})
 		r.mu.Lock()
 		pc := r.drone
 		r.mu.Unlock()
@@ -184,6 +201,33 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 	return false // başka camera-service mesajları aynen RALPH'a gider
 }
 
+// ensureDrone drone ayağı yoksa (ve kurulmuyorsa) kurar; varsa dokunmaz.
+func (r *Relay) ensureDrone() {
+	r.mu.Lock()
+	if r.drone != nil || r.starting {
+		r.mu.Unlock()
+		return
+	}
+	r.starting = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.starting = false
+		r.mu.Unlock()
+	}()
+	r.startDrone()
+}
+
+// requestKeyframe drone'a PLI gönderir (yeni RALPH bağlantısı / track yeni geldi: IDR beklemeden başlasın).
+func (r *Relay) requestKeyframe() {
+	r.mu.Lock()
+	d, tr := r.drone, r.remote
+	r.mu.Unlock()
+	if d != nil && tr != nil {
+		_ = d.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(tr.SSRC())}})
+	}
+}
+
 func (r *Relay) startDrone() {
 	r.closeDrone()
 	pc, err := r.api.NewPeerConnection(webrtc.Configuration{}) // LAN: iceServers yok
@@ -196,6 +240,16 @@ func (r *Relay) startDrone() {
 	}
 	gate := &candGate{send: r.Sig.SendToDrone}
 	pc.OnICECandidate(gate.Add)
+	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		if st != webrtc.PeerConnectionStateFailed && st != webrtc.PeerConnectionStateClosed {
+			return
+		}
+		r.mu.Lock() // ölü bağlantı: bir sonraki status yeniden kurabilsin
+		if r.drone == pc {
+			r.drone, r.remote = nil, nil
+		}
+		r.mu.Unlock()
+	})
 	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		r.mu.Lock()
 		r.remote = tr
@@ -204,12 +258,37 @@ func (r *Relay) startDrone() {
 		}
 		local := r.local
 		r.mu.Unlock()
+		c := tr.Codec()
+		r.event("drone_track", map[string]any{"mime": c.MimeType, "fmtp": c.SDPFmtpLine,
+			"clock_rate": c.ClockRate, "payload_type": c.PayloadType, "ssrc": uint32(tr.SSRC())})
+		r.requestKeyframe() // RALPH bu sırada zaten bağlıysa ilk IDR'yi beklemesin
+
+		var (
+			depkt   codecs.H264Packet
+			au      []byte
+			lastSeq uint16
+			haveSeq bool
+		)
 		for { // RTP'yi AYNEN aktar (SEI akışın içinde)
 			pkt, _, err := tr.ReadRTP()
 			if err != nil {
 				return
 			}
 			_ = local.WriteRTP(pkt)
+			if r.OnAU == nil {
+				continue
+			}
+			if haveSeq && pkt.SequenceNumber != lastSeq+1 { // kayıp: yarım AU'yu at
+				au, depkt = nil, codecs.H264Packet{}
+			}
+			lastSeq, haveSeq = pkt.SequenceNumber, true
+			if b, err := depkt.Unmarshal(pkt.Payload); err == nil {
+				au = append(au, b...)
+			}
+			if pkt.Marker && len(au) > 0 {
+				r.OnAU(au)
+				au = nil
+			}
 		}
 	})
 	r.mu.Lock()
@@ -254,6 +333,7 @@ func (r *Relay) OnRalph(e camws.Envelope) bool {
 			SDP string `json:"sdp"`
 		}
 		_ = json.Unmarshal(e.Data, &d)
+		r.event("sdp", map[string]any{"from": "ralph_offer", "sdp": d.SDP})
 		// Yeni offer = yeni PeerConnection (RALPH reconnect'te aynı WS üzerinden yeniden offer verir):
 		// eski adaylar atılır. Mesajlar sırayla işlendiği için yeni adaylar bundan SONRA gelir.
 		r.mu.Lock()
@@ -318,12 +398,7 @@ func (r *Relay) answerRalph(sdp string) {
 			for _, p := range pkts {
 				switch p.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-					r.mu.Lock()
-					d, tr := r.drone, r.remote
-					r.mu.Unlock()
-					if d != nil && tr != nil {
-						_ = d.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(tr.SSRC())}})
-					}
+					r.requestKeyframe()
 				}
 			}
 		}
@@ -342,9 +417,11 @@ func (r *Relay) answerRalph(sdp string) {
 	pend := r.pendingR
 	r.pendingR = nil
 	r.mu.Unlock()
+	r.event("sdp", map[string]any{"from": "proxy_answer_to_ralph", "sdp": ans.SDP})
 	_ = r.Sig.SendToRalph(cs("answer", map[string]any{"sdp": ans.SDP}))
 	gate.Open()
 	for _, c := range pend {
 		_ = pc.AddICECandidate(c)
 	}
+	r.requestKeyframe() // yeni RALPH bağlantısı: drone'dan hemen IDR iste
 }

@@ -13,7 +13,20 @@ go get github.com/pion/webrtc/v4 github.com/pion/rtcp && go build -tags pion -o 
 cp scene.example.json scene.json                  # surveyed tag'leri ve aracı sahana göre düzenle
 AR_DRONE=10.0.2.100:80 AR_LISTEN=:80 ./ar-proxy   # :80 için setcap cap_net_bind_service veya iptables REDIRECT
 ```
-Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE`.
+Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
+
+## Gerçek drone'dan veri toplama (P1 / P0 girdisi)
+RALPH'ı proxy'ye bağla, bir süre video izle, sonra `rec/<zaman>/` altına bak:
+```bash
+D=$(ls -d rec/*/ | tail -1)
+# 1) GetStreamQuality / GetStatus yanıtları (ham protobuf); proto'su yoksa:
+jq -r 'select(.kind=="resp")|[.data.path,.data.pb]|@tsv' $D/events.jsonl
+jq -r 'select(.kind=="resp" and (.data.path|contains("GetStreamQuality")))|.data.pb' $D/events.jsonl | head -1 | base64 -d | protoc --decode_raw
+# 2) drone'un H.264 akışı (SPS/PPS/SEI dahil, Annex-B) + codec/SDP tanıları
+ffprobe -hide_banner $D/video.h264
+jq -c 'select(.kind=="drone_track" or .kind=="sdp")' $D/events.jsonl
+curl -s 127.0.0.1:9090/status   # video_aus / video_aus_with_sei
+```
 
 ## Paketler ve faz durumu
 | Paket | Görev | Durum |

@@ -40,8 +40,9 @@ func main() {
 	rec.Event("scene", map[string]any{"tags": sc.Tags, "car": sc.Car, "anchors": sc.AnchorsField()})
 
 	grpc := grpcproxy.New(cfg.Drone, rec)
+	grpc.RecordResponses = cfg.Tap
 
-	relay := &camws.Relay{Drone: cfg.Drone, NewHandler: newCameraHandlers(cfg.Drone)}
+	relay := &camws.Relay{Drone: cfg.Drone, NewHandler: newCameraHandlers(cfg.Drone, rec)}
 
 	mux := http.NewServeMux()
 	mux.Handle("/ws/ext", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +64,7 @@ func main() {
 			json.NewEncoder(w).Encode(map[string]any{
 				"drone": cfg.Drone, "grpc_active": grpc.Active.Load(), "requests": grpc.Requests.Load(),
 				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
+				"video_aus": videoAUs.Load(), "video_aus_with_sei": seiAUs.Load(),
 			})
 		})
 		log.Println(http.ListenAndServe(cfg.Status, m))

@@ -30,6 +30,12 @@ Araç görseli Unreal Engine ile üretilir.
 - `GrabFrame` / `TakeSnapshot` / kayıt (`StartRecording`) **gerçek kameradan** üretilir, araba içermez. RALPH `grabFrame()` çağırıyor;
   bunu kullanan bir özellik varsa araç o görüntüde olmaz (gerekirse proxy bu RPC'leri kompozit kareden üretebilir).
 
+## Son değişiklikler
+- Drone `status` mesajı tekrar gelince drone ayağı artık yeniden kurulmuyor (`ensureDrone`; testli). Ölü PeerConnection (failed/closed) bir sonraki status'ta yeniden kurulur.
+- Yeni RALPH bağlantısında ve drone track'i gelince drone'a PLI gidiyor (ilk IDR'yi beklemeden).
+- `grpcproxy.frameTap` 16 MiB'den büyük çerçevede izlemeyi bırakıyor (veri aynen geçer).
+- Kayıt: drone yanıtları (`AR_TAP`), drone video akışı (`video.h264`), codec/fmtp ve SDP tanı olayları, `/status` içinde `video_aus` sayaçları.
+
 ## Sıradaki işler
 1. Gecikme ölçümü (RTP giriş/çıkış, `/status`).
 2. Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini.

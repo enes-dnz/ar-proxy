@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func tsFor(seq uint32) int64 { return int64(seq)*1_000_000 + 12345 }
 
 // Sahte drone: WebSocket'e bağlanınca "streaming" bildirir, proxy'nin offer'ına cevap verir,
 // sonra her karesine MVC SEI damgası koyarak H.264 akıtır.
-func fakeDrone(t *testing.T) *httptest.Server {
+func fakeDrone(t *testing.T, repeatStatus bool, offers *atomic.Int32) *httptest.Server {
 	api := newAPI(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		up := websocket.Upgrader{}
@@ -81,6 +82,18 @@ func fakeDrone(t *testing.T) *httptest.Server {
 		var pc *webrtc.PeerConnection
 		stop := make(chan struct{})
 		defer close(stop)
+		if repeatStatus { // gerçek drone status'u tekrar gönderebilir
+			go func() {
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(150 * time.Millisecond):
+						ws.send("status", map[string]any{"streaming": true, "restarting": false})
+					}
+				}
+			}()
+		}
 		for {
 			var e wsEnv
 			if err := c.ReadJSON(&e); err != nil {
@@ -88,6 +101,7 @@ func fakeDrone(t *testing.T) *httptest.Server {
 			}
 			switch e.Type {
 			case "offer":
+				offers.Add(1)
 				var d struct{ SDP string }
 				json.Unmarshal(e.Data, &d)
 				pc, _ = api.NewPeerConnection(webrtc.Configuration{})
@@ -264,7 +278,11 @@ func (r *ralphClient) expectFrames(n int) {
 }
 
 func newProxy(t *testing.T) *httptest.Server {
-	drone := fakeDrone(t)
+	return newProxyOpts(t, false, new(atomic.Int32), nil, nil)
+}
+
+func newProxyOpts(t *testing.T, repeatStatus bool, offers *atomic.Int32, onAU func([]byte), onEvent func(string, any)) *httptest.Server {
+	drone := fakeDrone(t, repeatStatus, offers)
 	rl := &camws.Relay{
 		Drone: strings.TrimPrefix(drone.URL, "http://"),
 		NewHandler: func(s *camws.Session) camws.Handler {
@@ -272,6 +290,7 @@ func newProxy(t *testing.T) *httptest.Server {
 			if err != nil {
 				t.Fatal(err)
 			}
+			h.OnAU, h.OnEvent = onAU, onEvent
 			return h
 		},
 	}
@@ -293,4 +312,45 @@ func TestRelayRalphReOffer(t *testing.T) {
 	r.expectFrames(3)
 	r.offer()
 	r.expectFrames(3)
+}
+
+// Drone status'u tekrar gönderse bile drone ayağı yeniden kurulmamalı (tek offer), akış sürmeli.
+func TestRelayRepeatedStatusKeepsDroneLeg(t *testing.T) {
+	var offers atomic.Int32
+	r := newRalph(t, newProxyOpts(t, true, &offers, nil, nil).URL)
+	r.expectFrames(3)
+	time.Sleep(1200 * time.Millisecond) // ~8 tekrar status
+	r.expectFrames(5)
+	if n := offers.Load(); n != 1 {
+		t.Fatalf("drone'a %d offer gitti, 1 olmalıydı (status her seferinde ayağı yeniden kuruyor)", n)
+	}
+}
+
+// OnAU: drone'dan gelen access unit'ler SEI ile birlikte kayda verilmeli; OnEvent codec/SDP tanılarını vermeli.
+func TestRelayOnAUAndEvents(t *testing.T) {
+	var mu sync.Mutex
+	var aus, withSEI int
+	kinds := map[string]bool{}
+	px := newProxyOpts(t, false, new(atomic.Int32), func(au []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		aus++
+		if st, ok := sei.Parse(au); ok && st.TsMonoNs == tsFor(st.Seq) {
+			withSEI++
+		}
+	}, func(kind string, _ any) {
+		mu.Lock()
+		kinds[kind] = true
+		mu.Unlock()
+	})
+	r := newRalph(t, px.URL)
+	r.expectFrames(5)
+	mu.Lock()
+	defer mu.Unlock()
+	if aus < 5 || withSEI != aus {
+		t.Fatalf("OnAU: %d AU, %d SEI'li (hepsi SEI'li olmalı)", aus, withSEI)
+	}
+	if !kinds["drone_track"] || !kinds["sdp"] {
+		t.Fatalf("tanı olayları eksik: %v", kinds)
+	}
 }
