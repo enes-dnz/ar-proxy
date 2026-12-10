@@ -1,14 +1,14 @@
 {
-  "_comment": "Saha çerçevesi: yerçekimine hizalı, sağ-elli, Z AŞAĞI (NED ile aynı eksenler), metre. Tag'ler cm doğrulukla ÖLÇÜLMÜŞ olmalı. facing_yaw_deg: tag yüzeyinin DIŞA bakan normali, +x'ten +y'ye derece (y=-4'teki duvarın araca bakan yüzü = 90). camera: ÖRNEK değerler (HFOV≈82° varsayımı), tools/p0/calibrate.py çıktısıyla değiştir.",
+  "_comment": "Saha çerçevesi: yerçekimine hizalı, sağ-elli, Z AŞAĞI (NED ile aynı eksenler), metre. Tag'ler cm doğrulukla ÖLÇÜLMÜŞ olmalı. facing_yaw_deg: tag yüzeyinin DIŞA bakan normali, +x'ten +y'ye derece (y=-3'teki duvarın araca bakan yüzü = 90). Tag yerleşimi sentetik testte (tools/p0) doğrulanmış ÖRNEKTİR: tag'ler araç tavanının (1.5 m) üstünde, tag-drone mesafesi <= ~7 m. camera: ÖRNEK değerler (HFOV≈82° varsayımı), tools/p0/calibrate.py çıktısıyla değiştir.",
   "tag_family": "tag36h11",
   "camera": { "width": 640, "height": 360, "fx": 368.1, "fy": 368.1, "cx": 320.0, "cy": 180.0, "dist": [0, 0, 0, 0, 0] },
   "tags": [
-    { "id": 0, "pos": [-3.0, -4.0, -1.2], "size_m": 0.36, "facing_yaw_deg": 90 },
-    { "id": 1, "pos": [ 0.0, -4.0, -1.2], "size_m": 0.36, "facing_yaw_deg": 90 },
-    { "id": 2, "pos": [ 3.0, -4.0, -1.2], "size_m": 0.36, "facing_yaw_deg": 90 },
-    { "id": 3, "pos": [-3.0, -4.0, -2.4], "size_m": 0.36, "facing_yaw_deg": 90 },
-    { "id": 4, "pos": [ 0.0, -4.0, -2.4], "size_m": 0.36, "facing_yaw_deg": 90 },
-    { "id": 5, "pos": [ 3.0, -4.0, -2.4], "size_m": 0.36, "facing_yaw_deg": 90 }
+    { "id": 0, "pos": [-3.0, -3.0, -2.0], "size_m": 0.34, "facing_yaw_deg": 90 },
+    { "id": 1, "pos": [ 0.0, -3.0, -2.0], "size_m": 0.34, "facing_yaw_deg": 90 },
+    { "id": 2, "pos": [ 3.0, -3.0, -2.0], "size_m": 0.34, "facing_yaw_deg": 90 },
+    { "id": 3, "pos": [-3.0, -3.0, -3.0], "size_m": 0.34, "facing_yaw_deg": 90 },
+    { "id": 4, "pos": [ 0.0, -3.0, -3.0], "size_m": 0.34, "facing_yaw_deg": 90 },
+    { "id": 5, "pos": [ 3.0, -3.0, -3.0], "size_m": 0.34, "facing_yaw_deg": 90 }
   ],
   "car": { "pos": [0.0, 0.0, -0.75], "yaw_deg": 0.0, "length_m": 4.5, "width_m": 1.8, "height_m": 1.5, "model": "" },
   "light": { "hdri": "", "sun_az_deg": 200, "sun_elev_deg": 55, "intensity": 1.0 },

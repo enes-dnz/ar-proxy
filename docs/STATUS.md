@@ -12,7 +12,7 @@ Araç görseli Unreal Engine ile üretilir.
 | Camera pose (AprilTag PnP) | **YOK** (arayüz var) |
 | Renderer (Unreal) | **YOK** (arayüz var) |
 | NVENC/encode + SEI kopyası | **YOK** (SEI yazma/okuma kodu var, encode yok) |
-| Scene manager | kısmen: tag/araç/anchor var; **kamera intrinsics, duvar tag yerleşimi, ışık/HDRI, araç modeli yolu yok** |
+| Scene manager | var: tag (yönlü, `facing_yaw_deg`), kamera intrinsics, ışık, araç modeli yolu, anchor |
 | Clock (CM4 ofseti) | **YOK** |
 | Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Hâlâ yok: kare başına poz, kompozit video (P2 ile) |
 | Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **kısmen:** proxy içi pay ölçülüyor (`/status` → `relay`, `scripts/status.sh`); uçtan uca (RALPH ekranı) proxy'li/proxysiz karşılaştırma elle yapılır, aşağıya bak |
@@ -52,8 +52,18 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 
 ## Sıradaki işler
 1. ~~Gecikme ölçümü~~ (proxy payı tamam; uçtan uca karşılaştırma gerçek drone ile yapılacak).
-2. Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini.
+2. ~~Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini~~ → `tools/p0` (sentetik veriyle doğrulandı; gerçek kalibrasyon ve saha kaydı bekliyor).
 3. Poz → Unreal render süreci (arabayı şeffaf RGBA + gölge olarak, kare başına poz ile), birleştirme.
 4. Encode + SEI kopyası + RTP paketleme; PLI'yi encoder'a bağlama.
 5. Clock ofseti, recorder'a poz ve kompozit video.
-6. `StreamMedia` içindeki video yeniden yazımı (RALPH videoyu oradan da alıyorsa).
+6. ~~`StreamMedia` yeniden yazımı~~ gerekmez (RALPH videoyu yalnızca WebRTC'den alıyor).
+
+## P0 araçları ve sentetik bulgular (tools/p0)
+Saha hazır olmadan, bilinen poza sahip sentetik kareler (`synth.py`) üzerinde `pose_eval.py` ile ölçüldü
+(640x360, HFOV 82° VARSAYIMI, 34 cm tag36h11, gürültü+bulanıklık):
+- Tüm tag'ler araç arkasında tek duvarda ve araç tavanının altındaysa araç tag'leri kapatır; tag'ler tavanın (1.5 m) üstünde olmalı.
+- tag36h11 8x8 hücre: 18 cm (tek A4) tag ~3 m'den uzakta güvenilmez; 34 cm (2x2 A4) ~5-6 m. `tag_range.py` ile hesapla.
+- Varsayılan yerleşimle (6 tag, duvar y=-3, z=-2/-3 m): tespit %100, araç noktası izdüşüm hatası medyan ~1.9 px, p95 ~13.6 px,
+  araç hatası jitter'ı ~5 px RMS (ham PnP, filtresiz). Yani P2'de poz filtresi (ve tag sayısı düşünce güven kapısı) şart.
+- Koplanar tag'ler az sayıda ve uzakta ikili poz belirsizliğine düşer; `pose_eval.py` önceki pozla süreklilik seçer.
+Gerçek kapı (YOLO'nun render'lı araçta tespiti) hâlâ açık: render + YOLO P0 adımı.

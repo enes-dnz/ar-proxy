@@ -1,0 +1,3 @@
+numpy
+opencv-contrib-python-headless>=4.7
+pillow

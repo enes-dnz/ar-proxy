@@ -3,3 +3,7 @@
 /ar-proxy
 *.exe
 .idea/
+__pycache__/
+*.pyc
+synth_out/
+tools/p0/*.pdf
