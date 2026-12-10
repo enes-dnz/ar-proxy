@@ -1,11 +1,17 @@
 // Package camws: /ws/ext WebSocket köprüsü (RALPH <-> drone).
+//
+// Her RALPH bağlantısı için drone'a AYRI bir bağlantı açılır (1:1 oturum). RALPH'ın istek başlıkları
+// (x-fm-session, mvc-caller, Authorization, Cookie ...) ve alt protokolü drone'a taşınır; drone'un ilk
+// mesajları da oturum kurulduğu anda RALPH'a gider (kaybolmaz).
+//
 // extension=="camera-service" dışındaki her mesaj OLDUĞU GİBİ (aynı mesaj tipi, aynı bayt) iletilir.
-// camera-service (WebRTC signaling) mesajları Handler'a verilir; Handler ilgilenmezse (false) yine aynen iletilir.
+// camera-service (WebRTC signaling) mesajları Handler'a verilir; Handler tüketmezse (false) yine aynen iletilir.
 package camws
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"sync"
@@ -21,10 +27,12 @@ type Envelope struct {
 	Data      json.RawMessage `json:"data"`
 }
 
-// Handler camera-service signaling'ini üstlenir (örn. WebRTC relay). true = mesajı ben tükettim.
+// Handler bir oturumun camera-service signaling'ini üstlenir (örn. WebRTC relay).
+// true = mesajı ben tükettim (iletme); false = aynen ilet.
 type Handler interface {
 	OnDrone(env Envelope) bool
 	OnRalph(env Envelope) bool
+	Close()
 }
 
 type conn struct {
@@ -39,128 +47,157 @@ func (c *conn) write(mt int, b []byte) error {
 	return c.c.WriteMessage(mt, b)
 }
 
-type Relay struct {
-	Drone   string // host:port
-	Handler Handler
+// Session bir RALPH bağlantısı ile ona eşlik eden drone bağlantısıdır.
+type Session struct {
+	Header http.Header // RALPH'ın el sıkışma başlıkları (salt okunur)
 
-	mu    sync.RWMutex
-	drone *conn
-	ralph *conn
-
-	DroneStreaming atomic.Bool
+	ralph, drone *conn
+	streaming    atomic.Bool
+	owner        *Relay
 }
 
-var up = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-
-func (r *Relay) get() (d, a *conn) { r.mu.RLock(); defer r.mu.RUnlock(); return r.drone, r.ralph }
-
-func (r *Relay) SendToDrone(env any) error { return r.sendJSON(true, env) }
-func (r *Relay) SendToRalph(env any) error { return r.sendJSON(false, env) }
-
-func (r *Relay) sendJSON(toDrone bool, env any) error {
+func (s *Session) send(c *conn, env any) error {
 	b, err := json.Marshal(env)
 	if err != nil {
 		return err
 	}
-	d, a := r.get()
-	c := a
-	if toDrone {
-		c = d
-	}
-	if c == nil {
-		return websocket.ErrCloseSent
-	}
 	return c.write(websocket.TextMessage, b)
 }
 
-func (r *Relay) peek(raw []byte) (Envelope, bool) {
+func (s *Session) SendToDrone(env any) error { return s.send(s.drone, env) }
+func (s *Session) SendToRalph(env any) error { return s.send(s.ralph, env) }
+
+func (s *Session) setStreaming(v bool) {
+	if s.streaming.Swap(v) != v {
+		if v {
+			s.owner.Streaming.Add(1)
+		} else {
+			s.owner.Streaming.Add(-1)
+		}
+	}
+}
+
+type Relay struct {
+	Drone string // host:port
+	// NewHandler her oturum için signaling işleyicisi üretir; nil ya da nil dönerse saf aktarım.
+	NewHandler func(s *Session) Handler
+
+	Sessions  atomic.Int64 // açık RALPH oturumu
+	Streaming atomic.Int64 // drone'u "streaming" bildiren oturum
+}
+
+var up = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+// El sıkışmaya ait ya da hop-by-hop başlıklar drone'a taşınmaz (gorilla kendisi yazar).
+var skipHeader = map[string]bool{
+	"Upgrade": true, "Connection": true, "Host": true, "Content-Length": true,
+	"Sec-Websocket-Key": true, "Sec-Websocket-Version": true, "Sec-Websocket-Extensions": true,
+	"Sec-Websocket-Protocol": true, "Sec-Websocket-Accept": true,
+}
+
+func forwardHeader(in http.Header) http.Header {
+	out := http.Header{}
+	for k, vv := range in {
+		if skipHeader[http.CanonicalHeaderKey(k)] {
+			continue
+		}
+		out[k] = append([]string(nil), vv...)
+	}
+	return out
+}
+
+var cameraMarker = []byte("camera-service")
+
+// peek yalnızca camera-service zarfını ayrıştırır; diğer mesajlar için JSON'a hiç dokunmaz.
+func peek(mt int, raw []byte) (Envelope, bool) {
 	var e Envelope
+	if mt != websocket.TextMessage || !bytes.Contains(raw, cameraMarker) {
+		return e, false
+	}
 	if json.Unmarshal(raw, &e) != nil || e.Extension != "camera-service" {
 		return e, false
 	}
 	return e, true
 }
 
-// ServeHTTP RALPH'ın /ws/ext bağlantısını kabul eder.
+// ServeHTTP RALPH'ın /ws/ext bağlantısını kabul eder ve drone'a eşlik eden bağlantıyı açar.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	ws, err := up.Upgrade(w, req, nil)
+	d := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: websocket.Subprotocols(req)}
+	dws, resp, err := d.DialContext(req.Context(), "ws://"+r.Drone+"/ws/ext", forwardHeader(req.Header))
 	if err != nil {
+		code := http.StatusBadGateway
+		if resp != nil {
+			code = resp.StatusCode // drone reddettiyse aynı kodu ilet (örn. 401/403)
+		}
+		http.Error(w, "drone /ws/ext: "+err.Error(), code)
 		return
 	}
-	c := &conn{c: ws}
-	r.mu.Lock()
-	if r.ralph != nil {
-		r.ralph.c.Close()
+	var rh http.Header
+	if p := dws.Subprotocol(); p != "" {
+		rh = http.Header{"Sec-Websocket-Protocol": {p}}
 	}
-	r.ralph = c
-	r.mu.Unlock()
-	log.Printf("[ws] RALPH bağlandı")
-	defer func() {
-		r.mu.Lock()
-		if r.ralph == c {
-			r.ralph = nil
-		}
-		r.mu.Unlock()
-		ws.Close()
-		log.Printf("[ws] RALPH ayrıldı")
-	}()
-	for {
-		mt, raw, err := ws.ReadMessage()
-		if err != nil {
-			return
-		}
-		if env, ok := r.peek(raw); ok && r.Handler != nil && r.Handler.OnRalph(env) {
-			continue
-		}
-		if d, _ := r.get(); d != nil {
-			_ = d.write(mt, raw)
-		}
+	rws, err := up.Upgrade(w, req, rh)
+	if err != nil {
+		dws.Close()
+		return
 	}
+
+	s := &Session{Header: req.Header, ralph: &conn{c: rws}, drone: &conn{c: dws}, owner: r}
+	var h Handler
+	if r.NewHandler != nil {
+		h = r.NewHandler(s)
+	}
+	r.Sessions.Add(1)
+	log.Printf("[ws] oturum açıldı: RALPH %s <-> drone %s", req.RemoteAddr, r.Drone)
+
+	done := make(chan struct{}, 2)
+	go func() { pump(s, s.drone, s.ralph, true, h); done <- struct{}{} }()  // drone -> ralph
+	go func() { pump(s, s.ralph, s.drone, false, h); done <- struct{}{} }() // ralph -> drone
+	<-done
+	// bir taraf kapandı: ikisini de kapat, diğer pompa da çıksın
+	rws.Close()
+	dws.Close()
+	<-done
+	if h != nil {
+		h.Close()
+	}
+	s.setStreaming(false)
+	r.Sessions.Add(-1)
+	log.Printf("[ws] oturum kapandı: RALPH %s", req.RemoteAddr)
 }
 
-// RunDrone drone'un /ws/ext'ine bağlanır; kopunca 2.5 sn'de bir yeniden dener.
-func (r *Relay) RunDrone(ctx context.Context) {
-	for ctx.Err() == nil {
-		ws, _, err := websocket.DefaultDialer.DialContext(ctx, "ws://"+r.Drone+"/ws/ext", nil)
+// pump from'dan okur, to'ya yazar. fromDrone: from drone mu (status izleme + OnDrone).
+func pump(s *Session, from, to *conn, fromDrone bool, h Handler) {
+	for {
+		mt, raw, err := from.c.ReadMessage()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2500 * time.Millisecond):
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) { // kapanış kodunu karşı tarafa taşı
+				_ = to.c.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(ce.Code, ce.Text), time.Now().Add(time.Second))
 			}
-			continue
+			return
 		}
-		c := &conn{c: ws}
-		r.mu.Lock()
-		r.drone = c
-		r.mu.Unlock()
-		log.Printf("[ws] drone bağlandı: %s", r.Drone)
-
-		for {
-			mt, raw, err := ws.ReadMessage()
-			if err != nil {
-				break
+		if env, ok := peek(mt, raw); ok {
+			if fromDrone && env.Type == "status" {
+				var st struct{ Streaming, Restarting bool }
+				_ = json.Unmarshal(env.Data, &st)
+				s.setStreaming(st.Streaming && !st.Restarting)
 			}
-			if env, ok := r.peek(raw); ok {
-				if env.Type == "status" {
-					var s struct{ Streaming, Restarting bool }
-					_ = json.Unmarshal(env.Data, &s)
-					r.DroneStreaming.Store(s.Streaming && !s.Restarting)
+			if h != nil {
+				consumed := false
+				if fromDrone {
+					consumed = h.OnDrone(env)
+				} else {
+					consumed = h.OnRalph(env)
 				}
-				if r.Handler != nil && r.Handler.OnDrone(env) {
+				if consumed {
 					continue
 				}
 			}
-			if _, a := r.get(); a != nil {
-				_ = a.write(mt, raw)
-			}
 		}
-		r.mu.Lock()
-		if r.drone == c {
-			r.drone = nil
+		if to.write(mt, raw) != nil {
+			return
 		}
-		r.mu.Unlock()
-		r.DroneStreaming.Store(false)
-		ws.Close()
 	}
 }

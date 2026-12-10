@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,13 +41,11 @@ func main() {
 
 	grpc := grpcproxy.New(cfg.Drone, rec)
 
-	relay := &camws.Relay{Drone: cfg.Drone}
-	relay.Handler = newCameraHandler(relay, cfg.Drone)
-	go relay.RunDrone(ctx)
+	relay := &camws.Relay{Drone: cfg.Drone, NewHandler: newCameraHandlers(cfg.Drone)}
 
 	mux := http.NewServeMux()
 	mux.Handle("/ws/ext", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Upgrade") != "" {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			relay.ServeHTTP(w, r)
 			return
 		}
@@ -63,7 +62,7 @@ func main() {
 		m.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{
 				"drone": cfg.Drone, "grpc_active": grpc.Active.Load(), "requests": grpc.Requests.Load(),
-				"drone_streaming": relay.DroneStreaming.Load(),
+				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
 			})
 		})
 		log.Println(http.ListenAndServe(cfg.Status, m))

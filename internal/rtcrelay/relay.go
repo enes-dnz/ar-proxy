@@ -13,6 +13,7 @@ import (
 	"log"
 	"sync"
 
+	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
@@ -53,7 +54,13 @@ func New(sig Signaler, droneHost string) (*Relay, error) {
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		return nil, err
 	}
-	return &Relay{Sig: sig, DroneHost: droneHost, api: webrtc.NewAPI(webrtc.WithMediaEngine(m))}, nil
+	// NACK / RTCP raporları / TWCC: bunlar olmadan paket kaybında video bozulur (interceptor kaydı şart).
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
+		return nil, err
+	}
+	return &Relay{Sig: sig, DroneHost: droneHost,
+		api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir))}, nil
 }
 
 var _ camws.Handler = (*Relay)(nil)
@@ -88,6 +95,40 @@ func sendCand(send func(any) error, c *webrtc.ICECandidate) {
 	_ = send(cs("candidate", map[string]any{"candidate": map[string]any{"candidate": j.Candidate, "sdpMid": mid, "sdpMLineIndex": idx}}))
 }
 
+// candGate: yerel ICE adayları, SDP (offer/answer) karşı tarafa GİTMEDEN önce gönderilmez; libwebrtc
+// remote description yokken gelen adayı reddeder. Open() sonrası bekleyenler sırayla akar.
+type candGate struct {
+	mu   sync.Mutex
+	open bool
+	q    []*webrtc.ICECandidate
+	send func(any) error
+}
+
+func (g *candGate) Add(c *webrtc.ICECandidate) {
+	if c == nil {
+		return
+	}
+	g.mu.Lock()
+	if !g.open {
+		g.q = append(g.q, c)
+		g.mu.Unlock()
+		return
+	}
+	g.mu.Unlock()
+	sendCand(g.send, c)
+}
+
+func (g *candGate) Open() {
+	g.mu.Lock()
+	g.open = true
+	q := g.q
+	g.q = nil
+	g.mu.Unlock()
+	for _, c := range q {
+		sendCand(g.send, c)
+	}
+}
+
 // OnDrone: drone'un camera-service mesajları (status / answer / candidate).
 func (r *Relay) OnDrone(e camws.Envelope) bool {
 	switch e.Type {
@@ -95,12 +136,12 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 		var s struct{ Streaming, Restarting bool }
 		_ = json.Unmarshal(e.Data, &s)
 		if s.Streaming && !s.Restarting {
+			// RALPH'a PROXY'nin durumu answerRalph'ta bildirilir (drone'unki değil): akış hazır olunca streaming=true.
 			go r.startDrone()
-		} else {
-			r.closeDrone()
+			return true
 		}
-		// RALPH'a PROXY'nin durumunu bildir (drone'unkini değil): akış gelene kadar streaming=false.
-		return true
+		r.closeDrone()
+		return false // akış durdu/yeniden başlıyor: drone'un status'u RALPH'a aynen gitsin
 	case "answer":
 		var d struct {
 			SDP string `json:"sdp"`
@@ -124,6 +165,7 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 		for _, c := range pend {
 			_ = pc.AddICECandidate(c)
 		}
+		return true
 	case "candidate":
 		if c, ok := candOf(e); ok {
 			r.mu.Lock()
@@ -136,8 +178,9 @@ func (r *Relay) OnDrone(e camws.Envelope) bool {
 				_ = pc.AddICECandidate(c)
 			}
 		}
+		return true
 	}
-	return true
+	return false // başka camera-service mesajları aynen RALPH'a gider
 }
 
 func (r *Relay) startDrone() {
@@ -150,7 +193,8 @@ func (r *Relay) startDrone() {
 	if _, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 		return
 	}
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) { sendCand(r.Sig.SendToDrone, c) })
+	gate := &candGate{send: r.Sig.SendToDrone}
+	pc.OnICECandidate(gate.Add)
 	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		r.mu.Lock()
 		r.remote = tr
@@ -176,6 +220,19 @@ func (r *Relay) startDrone() {
 		return
 	}
 	_ = r.Sig.SendToDrone(cs("offer", map[string]any{"sdp": offer.SDP, "host": r.DroneHost}))
+	gate.Open()
+}
+
+// Close oturum bitince iki PeerConnection'ı da kapatır.
+func (r *Relay) Close() {
+	r.closeDrone()
+	r.mu.Lock()
+	pc := r.ralph
+	r.ralph = nil
+	r.mu.Unlock()
+	if pc != nil {
+		_ = pc.Close()
+	}
 }
 
 func (r *Relay) closeDrone() {
@@ -197,6 +254,7 @@ func (r *Relay) OnRalph(e camws.Envelope) bool {
 		}
 		_ = json.Unmarshal(e.Data, &d)
 		go r.answerRalph(d.SDP)
+		return true
 	case "candidate":
 		if c, ok := candOf(e); ok {
 			r.mu.Lock()
@@ -209,8 +267,9 @@ func (r *Relay) OnRalph(e camws.Envelope) bool {
 				_ = pc.AddICECandidate(c)
 			}
 		}
+		return true
 	}
-	return true
+	return false // başka camera-service mesajları aynen drone'a gider
 }
 
 func (r *Relay) answerRalph(sdp string) {
@@ -232,7 +291,8 @@ func (r *Relay) answerRalph(sdp string) {
 	if err != nil {
 		return
 	}
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) { sendCand(r.Sig.SendToRalph, c) })
+	gate := &candGate{send: r.Sig.SendToRalph}
+	pc.OnICECandidate(gate.Add)
 	if err = pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
 		log.Printf("[rtc] ralph offer: %v", err)
 		return
@@ -271,6 +331,7 @@ func (r *Relay) answerRalph(sdp string) {
 	r.mu.Unlock()
 	_ = r.Sig.SendToRalph(cs("answer", map[string]any{"sdp": ans.SDP}))
 	_ = r.Sig.SendToRalph(cs("status", map[string]any{"streaming": true, "restarting": false}))
+	gate.Open()
 	for _, c := range pend {
 		_ = pc.AddICECandidate(c)
 	}

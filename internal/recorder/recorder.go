@@ -24,6 +24,7 @@ type Recorder struct {
 	evF    *os.File
 	vid    *os.File
 	closed bool
+	stop   chan struct{}
 }
 
 func Open(root string) (*Recorder, error) {
@@ -40,12 +41,34 @@ func Open(root string) (*Recorder, error) {
 		ef.Close()
 		return nil, err
 	}
-	return &Recorder{dir: dir, ev: bufio.NewWriter(ef), evF: ef, vid: vf}, nil
+	r := &Recorder{dir: dir, ev: bufio.NewWriter(ef), evF: ef, vid: vf, stop: make(chan struct{})}
+	go r.flushLoop()
+	return r, nil
+}
+
+// flushLoop olayları diske düzenli yazar: süreç çökse ya da güç gitse truth kaydı en çok ~250 ms kaybeder.
+func (r *Recorder) flushLoop() {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-r.stop:
+			return
+		case <-t.C:
+			r.mu.Lock()
+			if !r.closed {
+				r.ev.Flush()
+				r.vid.Sync()
+			}
+			r.mu.Unlock()
+		}
+	}
 }
 
 func (r *Recorder) Dir() string { return r.dir }
 
 type line struct {
+	TWallNs  int64  `json:"t_wall_ns"` // UnixNano: drone saatiyle (Clock) hizalamak için
 	TProxyNs int64  `json:"t_proxy_ns"`
 	Kind     string `json:"kind"`
 	Data     any    `json:"data"`
@@ -56,7 +79,7 @@ func (r *Recorder) Event(kind string, data any) {
 	if r == nil {
 		return
 	}
-	b, err := json.Marshal(line{TProxyNs: int64(time.Since(start)), Kind: kind, Data: data})
+	b, err := json.Marshal(line{TWallNs: time.Now().UnixNano(), TProxyNs: int64(time.Since(start)), Kind: kind, Data: data})
 	if err != nil {
 		return
 	}
@@ -69,13 +92,16 @@ func (r *Recorder) Event(kind string, data any) {
 	r.ev.WriteByte('\n')
 }
 
-// Command istemciden drone'a iletilen her gRPC mesajı (ham protobuf, base64).
-func (r *Recorder) Command(path, session string, payload []byte) {
-	const max = 64 << 10
-	if len(payload) > max {
-		payload = payload[:max]
+// Command istemciden drone'a iletilen her gRPC mesajı (ham protobuf, base64). compressed=true ise
+// payload gRPC sıkıştırmalı gelmiştir ve çözülmeden kaydedilir. Çok büyük mesaj kesilir; truncated ile işaretlenir.
+func (r *Recorder) Command(path, session string, compressed bool, payload []byte) {
+	const max = 1 << 20
+	n, trunc := len(payload), false
+	if n > max {
+		payload, trunc = payload[:max], true
 	}
-	r.Event("cmd", map[string]any{"path": path, "session": session, "pb": base64.StdEncoding.EncodeToString(payload)})
+	r.Event("cmd", map[string]any{"path": path, "session": session, "compressed": compressed,
+		"len": n, "truncated": trunc, "pb": base64.StdEncoding.EncodeToString(payload)})
 }
 
 // Video kompozit (araçlı) access unit'i ekler.
@@ -100,6 +126,7 @@ func (r *Recorder) Close() error {
 		return nil
 	}
 	r.closed = true
+	close(r.stop)
 	r.ev.Flush()
 	r.evF.Close()
 	return r.vid.Close()

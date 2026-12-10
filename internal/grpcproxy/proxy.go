@@ -58,7 +58,11 @@ func New(drone string, rec *recorder.Recorder) *Proxy {
 		FlushInterval: -1, // akışlı gRPC: hemen ilet
 		ModifyResponse: func(resp *http.Response) error {
 			if tap := p.ResponseTaps[resp.Request.URL.Path]; tap != nil && isGRPC(resp.Request) {
-				resp.Body = &frameTap{rc: resp.Body, on: func(b []byte) { tap(b) }}
+				resp.Body = &frameTap{rc: resp.Body, on: func(flag byte, b []byte) {
+					if flag == 0 {
+						tap(b)
+					}
+				}}
 			}
 			return nil
 		},
@@ -83,7 +87,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer p.Active.Add(-1)
 		// İstemciden drone'a giden her mesaj = komut (Send, StagePlan, RunPlan, OpenSession, KeepAlive...)
 		path, sess := r.URL.Path, r.Header.Get("x-fm-session")
-		r.Body = &frameTap{rc: r.Body, on: func(b []byte) { p.rec.Command(path, sess, b) }}
+		r.Body = &frameTap{rc: r.Body, on: func(flag byte, b []byte) { p.rec.Command(path, sess, flag != 0, b) }}
 	}
 	p.rp.ServeHTTP(w, r)
 }
@@ -91,7 +95,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // frameTap akıştan gRPC mesajlarını ([1B flag][4B len][payload]) ayıklar; veriyi DEĞİŞTİRMEDEN geçirir.
 type frameTap struct {
 	rc  io.ReadCloser
-	on  func(payload []byte)
+	on  func(flag byte, payload []byte)
 	buf bytes.Buffer
 }
 
@@ -105,9 +109,7 @@ func (f *frameTap) Read(p []byte) (int, error) {
 			if len(b) < 5+l {
 				break
 			}
-			if b[0] == 0 { // sıkıştırılmış mesajları çözmeden kaydetmiyoruz
-				f.on(append([]byte(nil), b[5:5+l]...))
-			}
+			f.on(b[0], append([]byte(nil), b[5:5+l]...)) // flag!=0: sıkıştırılmış, çözülmeden verilir
 			f.buf.Next(5 + l)
 		}
 	}
