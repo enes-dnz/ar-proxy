@@ -3,24 +3,55 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
 	"net"
+	"os"
+	"strings"
 	"time"
 
+	"sky/tools/ar-proxy/internal/arworker"
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/config"
 	"sky/tools/ar-proxy/internal/recorder"
 	"sky/tools/ar-proxy/internal/rtcrelay"
 	"sky/tools/ar-proxy/internal/sei"
 )
 
+var procStats = rtcrelay.NewProcStats()
+
+func procSnapshot() any { return procStats.Snapshot() }
+
+// workerDialer AR_WORKER ayarlıysa her RALPH oturumu için worker'a bağlanan işlevi üretir (yoksa nil: P1 saf aktarım).
+// Worker her bağlantıda bağımsız bir oturum (kendi decoder/encoder/poz filtresi) açar.
+func workerDialer(cfg config.Config) func(arworker.Handlers) (*arworker.Client, error) {
+	if cfg.Worker == "" {
+		return nil
+	}
+	network, addr := "unix", cfg.Worker
+	if strings.HasPrefix(addr, "tcp:") {
+		network, addr = "tcp", strings.TrimPrefix(addr, "tcp:")
+	}
+	hello := arworker.Hello{FPS: cfg.FPS, BitrateKbps: cfg.EncKbps, GOP: cfg.EncGOP} // Width/Height 0: akıştan (SPS)
+	if b, err := os.ReadFile(cfg.SceneCfg); err == nil && json.Valid(b) {
+		hello.Scene = b
+	}
+	log.Printf("AR worker hattı AÇIK: %s %s (bağlanamazsa saf aktarım sürer)", network, addr)
+	return func(h arworker.Handlers) (*arworker.Client, error) {
+		return arworker.Dial(network, addr, hello, h, 2*time.Second)
+	}
+}
+
 // newCameraHandlers her RALPH oturumu için ayrı bir WebRTC rölesi üretir. Drone'dan gelen video
 // (RTP aynen aktarılırken) ayrıca access unit olarak recorder'a yazılır: video.h264 (SPS/PPS/SEI görmek
 // ve P0 için gerçek görüntü). Aynı anda birden çok RALPH oturumu varsa akışlar aynı dosyada karışır.
-func newCameraHandlers(droneAddr string, rec *recorder.Recorder) func(*camws.Session) camws.Handler {
-	host, _, err := net.SplitHostPort(droneAddr)
+// Worker açıksa işlenmiş (araçlı) video video_ar.h264'e, kare başına poz "pose" olayı olarak kaydedilir.
+func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Session) camws.Handler {
+	host, _, err := net.SplitHostPort(cfg.Drone)
 	if err != nil {
-		host = droneAddr
+		host = cfg.Drone
 	}
+	dial := workerDialer(cfg)
 	return func(s *camws.Session) camws.Handler {
 		r, err := rtcrelay.New(s, host)
 		if err != nil {
@@ -37,6 +68,13 @@ func newCameraHandlers(droneAddr string, rec *recorder.Recorder) func(*camws.Ses
 			rec.Video(au) // asla bloklanmaz; kuyruk taşarsa rec_video_dropped artar
 		}
 		r.OnEvent = rec.Event
+		if dial != nil {
+			r.DialWorker, r.ProcStats = dial, procStats
+			r.OnProcessed = func(o arworker.AUOut, au []byte, in sei.Stamp) {
+				rec.VideoAR(au)
+				rec.Event("pose", map[string]any{"seq": in.Seq, "ts_mono_ns": in.TsMonoNs, "rtp_ts": o.RTPTS, "key": o.Key(), "pose": o.Pose})
+			}
+		}
 		return r
 	}
 }

@@ -19,8 +19,10 @@ import (
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
+	"sky/tools/ar-proxy/internal/arworker"
 	"sky/tools/ar-proxy/internal/camws"
 	"sky/tools/ar-proxy/internal/latency"
+	"sky/tools/ar-proxy/internal/sei"
 )
 
 type Signaler interface {
@@ -53,6 +55,15 @@ type Relay struct {
 	OnEvent func(kind string, data any)
 	// Stats (opsiyonel, nil güvenli): paket/AU gecikme ve kayıp ölçümü (/status). RTP yolu değişmez.
 	Stats *latency.Stats
+
+	// P2 (opsiyonel): DialWorker ayarlıysa video AR worker'dan geçer (process.go). nil ise P1 saf aktarım.
+	DialWorker func(arworker.Handlers) (*arworker.Client, error)
+	// OnProcessed: worker çıkışı (SEI geri yazılmış AU) + kare poz bilgisi + giriş damgası. Kayıt içindir; yavaş olmamalı.
+	OnProcessed func(o arworker.AUOut, au []byte, in sei.Stamp)
+	// ProcStats (opsiyonel): worker hattı sayaçları (/status).
+	ProcStats *ProcStats
+
+	proc *procState
 
 	mu       sync.Mutex
 	api      *webrtc.API
@@ -222,6 +233,19 @@ func (r *Relay) ensureDrone() {
 	r.startDrone()
 }
 
+// procFor worker hattını (DialWorker ayarlıysa) tembel kurar.
+func (r *Relay) procFor() *procState {
+	if r.DialWorker == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.proc == nil {
+		r.proc = newProc(r)
+	}
+	return r.proc
+}
+
 // requestKeyframe drone'a PLI gönderir (yeni RALPH bağlantısı / track yeni geldi: IDR beklemeden başlasın).
 func (r *Relay) requestKeyframe() {
 	r.mu.Lock()
@@ -266,6 +290,10 @@ func (r *Relay) startDrone() {
 		r.event("drone_track", map[string]any{"mime": c.MimeType, "fmtp": c.SDPFmtpLine,
 			"clock_rate": c.ClockRate, "payload_type": c.PayloadType, "ssrc": uint32(tr.SSRC())})
 		r.requestKeyframe() // RALPH bu sırada zaten bağlıysa ilk IDR'yi beklemesin
+		proc := r.procFor()
+		if proc != nil {
+			proc.onNewTrack()
+		}
 
 		var (
 			depkt   codecs.H264Packet
@@ -279,17 +307,26 @@ func (r *Relay) startDrone() {
 				return
 			}
 			tIn := time.Now()
-			_ = local.WriteRTP(pkt)
-			r.Stats.Packet(tIn, time.Now())                 // proxy içi kalış süresi (nil güvenli)
-			if haveSeq && pkt.SequenceNumber != lastSeq+1 { // kayıp: yarım AU'yu at
+			ts := pkt.Timestamp
+			gap := haveSeq && pkt.SequenceNumber != lastSeq+1
+			if proc == nil {
+				_ = local.WriteRTP(pkt)
+			} else {
+				proc.forwardRaw(local, pkt) // pass modunda aynen (seq yeniden numaralı), active modunda worker çıkışı gider
+			}
+			r.Stats.Packet(tIn, time.Now()) // proxy içi kalış süresi (nil güvenli)
+			if gap {                        // kayıp: yarım AU'yu at
 				r.Stats.Gap(pkt.SequenceNumber - lastSeq - 1)
 				au, depkt = nil, codecs.H264Packet{}
+				if proc != nil {
+					proc.onGap()
+				}
 			}
 			lastSeq, haveSeq = pkt.SequenceNumber, true
 			if pkt.Marker {
 				r.Stats.AU(tIn)
 			}
-			if r.OnAU == nil {
+			if r.OnAU == nil && proc == nil {
 				continue
 			}
 			if b, err := depkt.Unmarshal(pkt.Payload); err == nil {
@@ -297,7 +334,12 @@ func (r *Relay) startDrone() {
 			}
 			if pkt.Marker && len(au) > 0 {
 				t0 := time.Now()
-				r.OnAU(au)
+				if r.OnAU != nil {
+					r.OnAU(au)
+				}
+				if proc != nil {
+					proc.onAU(local, au, ts)
+				}
 				r.Stats.OnAU(time.Since(t0)) // OnAU bu goroutine'i tıkıyorsa burada görünür
 				au = nil
 			}
@@ -317,6 +359,12 @@ func (r *Relay) startDrone() {
 
 // Close oturum bitince iki PeerConnection'ı da kapatır.
 func (r *Relay) Close() {
+	r.mu.Lock()
+	pr := r.proc
+	r.mu.Unlock()
+	if pr != nil {
+		pr.close()
+	}
 	r.closeDrone()
 	r.mu.Lock()
 	pc := r.ralph
@@ -410,6 +458,9 @@ func (r *Relay) answerRalph(sdp string) {
 			for _, p := range pkts {
 				switch p.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					if pr := r.procFor(); pr != nil && pr.keyframeRequested() {
+						continue // worker encoder'ı IDR üretir; drone'a gitmez
+					}
 					r.requestKeyframe()
 				}
 			}

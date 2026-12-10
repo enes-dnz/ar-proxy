@@ -2,8 +2,16 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
+
+func atoi(v string, d int) int {
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	return d
+}
 
 type Config struct {
 	Listen   string   // GCS'in bağlandığı adres (drone portu 80'in yerine geçer)
@@ -12,6 +20,12 @@ type Config struct {
 	Status   string   // yerel durum/sağlık adresi (tarayıcı dashboard'u DEĞİL)
 	SceneCfg string   // sahne tanımı (surveyed tag'ler, araç, anchor)
 	Tap      []string // yanıtları events.jsonl'e yazılacak RPC yol alt dizgileri (AR_TAP, virgüllü)
+
+	// P2 worker hattı. Worker == "" ise kapalı (P1 saf aktarım).
+	Worker  string // unix soket yolu, ya da "tcp:host:port" (AR_WORKER)
+	EncKbps int    // worker encoder bitrate'i (AR_ENC_KBPS)
+	EncGOP  int    // worker encoder IDR aralığı, kare (AR_ENC_GOP)
+	FPS     int    // beklenen kare hızı (AR_FPS)
 }
 
 func env(k, d string) string {
@@ -29,6 +43,11 @@ func Load() Config {
 		Status:   env("AR_STATUS", "127.0.0.1:9090"),
 		SceneCfg: env("AR_SCENE", "./scene.json"),
 		Tap:      split(env("AR_TAP", "GetStreamQuality,GetStatus")),
+
+		Worker:  env("AR_WORKER", ""),
+		EncKbps: atoi(env("AR_ENC_KBPS", "1500"), 1500),
+		EncGOP:  atoi(env("AR_ENC_GOP", "25"), 25),
+		FPS:     atoi(env("AR_FPS", "25"), 25),
 	}
 }
 

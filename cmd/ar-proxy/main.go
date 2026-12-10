@@ -42,7 +42,7 @@ func main() {
 	grpc := grpcproxy.New(cfg.Drone, rec)
 	grpc.RecordResponses = cfg.Tap
 
-	relay := &camws.Relay{Drone: cfg.Drone, NewHandler: newCameraHandlers(cfg.Drone, rec)}
+	relay := &camws.Relay{Drone: cfg.Drone, NewHandler: newCameraHandlers(cfg, rec)}
 
 	mux := http.NewServeMux()
 	mux.Handle("/ws/ext", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +68,8 @@ func main() {
 				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
 				"video_aus": videoAUs.Load(), "video_aus_with_sei": seiAUs.Load(),
 				"rec_video_dropped": rec.VideoDropped(), "rec_event_dropped": rec.EventDropped(),
-				"relay": relayStats.Snapshot(),
+				"relay": relayStats.Snapshot(), "worker": procSnapshot(),
+				"rec_video_ar_dropped": rec.VideoARDropped(),
 			})
 		})
 		log.Println(http.ListenAndServe(cfg.Status, m))

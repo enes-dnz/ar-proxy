@@ -68,6 +68,13 @@ func addCand(pc *webrtc.PeerConnection, raw json.RawMessage) {
 
 func tsFor(seq uint32) int64 { return int64(seq)*1_000_000 + 12345 }
 
+// droneAU (opsiyonel): sahte drone'un k. karesi için gerçek H.264 AU'su (SEI'siz). nil ise sahte NAL'lar.
+// ralphOnAU (opsiyonel): sahte RALPH'ın aldığı her tam AU. Yalnızca gerçek-codec testleri ayarlar (seri koşar).
+var (
+	droneAU   func(seq uint32) []byte
+	ralphOnAU func([]byte)
+)
+
 // Sahte drone: WebSocket'e bağlanınca "streaming" bildirir, proxy'nin offer'ına cevap verir,
 // sonra her karesine MVC SEI damgası koyarak H.264 akıtır.
 func fakeDrone(t *testing.T, repeatStatus bool, offers *atomic.Int32) *httptest.Server {
@@ -129,10 +136,15 @@ func fakeDrone(t *testing.T, repeatStatus bool, offers *atomic.Int32) *httptest.
 							return
 						case <-time.After(33 * time.Millisecond):
 						}
-						au := []byte{0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xda, 0x05, 0x07, 0xe8}
-						au = append(au, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80)
-						au = append(au, sei.Build(sei.Stamp{Seq: seq, TsMonoNs: tsFor(seq), Kind: 0})...)
-						au = append(au, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x10, 0xff)
+						var au []byte
+						if droneAU != nil {
+							au = sei.Inject(droneAU(seq), sei.Stamp{Seq: seq, TsMonoNs: tsFor(seq), Kind: 0})
+						} else {
+							au = []byte{0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xda, 0x05, 0x07, 0xe8}
+							au = append(au, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80)
+							au = append(au, sei.Build(sei.Stamp{Seq: seq, TsMonoNs: tsFor(seq), Kind: 0})...)
+							au = append(au, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x10, 0xff)
+						}
 						_ = tr.WriteSample(media.Sample{Data: au, Duration: 33 * time.Millisecond})
 					}
 				}()
@@ -206,6 +218,9 @@ func (r *ralphClient) offer() {
 				au = append(au, out...)
 			}
 			if p.Marker {
+				if ralphOnAU != nil {
+					ralphOnAU(append([]byte(nil), au...))
+				}
 				if st, ok := sei.Parse(au); ok {
 					select {
 					case r.stamps <- st:
