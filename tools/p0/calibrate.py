@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drone kamerası iç parametre kalibrasyonu (satranç tahtası). EIS KAPALI, odak/çözünürlük sabit.
-  python3 calibrate.py --print-board board.png          # A4 yatay, 10x7 kare, 25 mm (yazdır, %100)
+  python3 calibrate.py --print-board board.pdf          # A4 yatay, 10x7 kare, 25 mm (PDF önerilir; .png de olur)
   python3 calibrate.py --images 'calib/*.png' [--scene ../../scene.json]   # camera.json (+ sahneyi günceller)
   python3 calibrate.py --selftest                       # sentetik doğrulama (köşe tespiti hariç)
 Tahtayı kadrajın her yerine, farklı açı/mesafede (30-40 kare) göster; tahta düz bir yüzeye yapışık olsun.
@@ -40,8 +40,9 @@ def print_board(path, cols, rows, sq_mm, dpi=300):
         for c in range(cols + 1):
             if (r + c) % 2 == 0:
                 img[oy + r * sq:oy + (r + 1) * sq, ox + c * sq:ox + (c + 1) * sq] = 0
-    cv2.imwrite(path, img)
-    print(f"{path}: {cols+1}x{rows+1} kare, {sq_mm} mm ({dpi} dpi, A4 yatay); %100 ölçekle yazdır, kareyi cetvelle doğrula")
+    from PIL import Image  # DPI bilgisi gömülü yaz: PDF A4 yatay sayfa, PNG 300 dpi meta
+    Image.fromarray(img).save(path, resolution=dpi, dpi=(dpi, dpi))
+    print(f"{path}: {cols+1}x{rows+1} kare, {sq_mm} mm ({dpi} dpi, A4 yatay); ölçeksiz yazdır, kareyi cetvelle doğrula")
 
 
 def selftest():
