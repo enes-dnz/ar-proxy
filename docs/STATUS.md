@@ -14,8 +14,8 @@ Araç görseli Unreal Engine ile üretilir.
 | NVENC/encode + SEI kopyası | **YOK** (SEI yazma/okuma kodu var, encode yok) |
 | Scene manager | kısmen: tag/araç/anchor var; **kamera intrinsics, duvar tag yerleşimi, ışık/HDRI, araç modeli yolu yok** |
 | Clock (CM4 ofseti) | **YOK** |
-| Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Hâlâ yok: kare başına poz, kompozit video (P2 ile) |
-| Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **YOK** |
+| Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Hâlâ yok: kare başına poz, kompozit video (P2 ile) |
+| Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **kısmen:** proxy içi pay ölçülüyor (`/status` → `relay`, `scripts/status.sh`); uçtan uca (RALPH ekranı) proxy'li/proxysiz karşılaştırma elle yapılır, aşağıya bak |
 | Pembe: ToF sanal engel | kapsam dışı (sonra) |
 
 ## RALPH tarafından doğrulananlar (WebRtcClient / CameraServiceSignalingChannel / SeiTapVideoDecoderFactory / CameraService)
@@ -30,6 +30,20 @@ Araç görseli Unreal Engine ile üretilir.
 - `GrabFrame` / `TakeSnapshot` / kayıt (`StartRecording`) **gerçek kameradan** üretilir, araba içermez. RALPH `grabFrame()` çağırıyor;
   bunu kullanan bir özellik varsa araç o görüntüde olmaz (gerekirse proxy bu RPC'leri kompozit kareden üretebilir).
 
+## Gerçek drone ile ilk oturum (2026-12-10)
+Sahte AP (`scripts/ap-up.sh`) + proxy ile RALPH değişmeden bağlandı: `ws_sessions=1`, `drone_streaming_sessions=1`, 253 AU'nun
+253'ünde SEI okundu (`video_aus_with_sei`). Drone video: H.264 `profile-level-id=42001f` fmtp, payload type 102, 90 kHz;
+akışın kendisi High profil, 640x360, 25 fps (`ffprobe video.h264`). RALPH yeniden bağlanınca ikinci `drone_track` (yeni SSRC) görüldü,
+yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'ı drone'dan önce gelirse) gerçek değerden farklı ama RALPH ile çalıştı.
+
+### Gecikme nasıl okunur (`scripts/status.sh -w`)
+- `pkt_residence_us`: paketin proxy içinde kalışı (ReadRTP -> WriteRTP). Proxy'nin kendi payı; loopback'te onlarca µs, gerçekte p99 ≪ 1 ms beklenir.
+- `on_au_us`: OnAU (kayıt/SEI) süresi. Büyükse video yolu tıkanıyor demektir; recorder ayrıldığı için küçük olmalı.
+- `au_interval_ms`: AU varış aralığı (25 fps ≈ 40 ms; p99/max jitter).
+- `owd_rel_ms`: SEI `ts_mono_ns`'ten göreli tek yön gecikme (pencere minimumuna göre). Mutlak değil: Clock yok.
+- `lost_pkts`: drone -> proxy ayağındaki RTP kaybı.
+- ≤ 80 ms kapısı uçtan uca ister: aynı sahnede (ms sayaçlı ekran) önce drone'a doğrudan, sonra proxy üzerinden bağlanıp RALPH ekranının fotoğrafını karşılaştır.
+
 ## Son değişiklikler
 - Drone `status` mesajı tekrar gelince drone ayağı artık yeniden kurulmuyor (`ensureDrone`; testli). Ölü PeerConnection (failed/closed) bir sonraki status'ta yeniden kurulur.
 - Yeni RALPH bağlantısında ve drone track'i gelince drone'a PLI gidiyor (ilk IDR'yi beklemeden).
@@ -37,7 +51,7 @@ Araç görseli Unreal Engine ile üretilir.
 - Kayıt: drone yanıtları (`AR_TAP`), drone video akışı (`video.h264`), codec/fmtp ve SDP tanı olayları, `/status` içinde `video_aus` sayaçları.
 
 ## Sıradaki işler
-1. Gecikme ölçümü (RTP giriş/çıkış, `/status`).
+1. ~~Gecikme ölçümü~~ (proxy payı tamam; uçtan uca karşılaştırma gerçek drone ile yapılacak).
 2. Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini.
 3. Poz → Unreal render süreci (arabayı şeffaf RGBA + gölge olarak, kare başına poz ile), birleştirme.
 4. Encode + SEI kopyası + RTP paketleme; PLI'yi encoder'a bağlama.

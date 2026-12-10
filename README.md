@@ -15,6 +15,20 @@ AR_DRONE=10.0.2.100:80 AR_LISTEN=:80 ./ar-proxy   # :80 için setcap cap_net_bin
 ```
 Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
 
+## Sahte drone AP'si ile bağlanma (RALPH değişmeden)
+
+RALPH `MVCSKYLITE*` Wi-Fi'ını tarayıp drone'a bağlanır; bu yüzden PC aynı adı yayınlar ve proxy drone adresinde (`10.0.2.100:80`) durur.
+Gerçek drone PC'ye kablolu bağlı olmalı (`AR_DRONE`, varsayılan `192.168.2.10:80`). Gerekenler: `hostapd dnsmasq iw jq`.
+
+```
+sudo scripts/ap-up.sh     # AP + DHCP (internet wifi'ı bırakılır; kart tek kanal)
+scripts/run-proxy.sh      # -tags pion ile derler, :80 için setcap, çalıştırır
+scripts/status.sh -w      # oturum, video, gecikme/kayıp sayaçları
+sudo scripts/ap-down.sh   # geri al
+```
+Ayarlar ortam değişkenleriyle (`SSID`, `HW_MODE`, `CHANNEL`, `AP_ADDR`, ...); ayrıntı script başlıklarında.
+TR'de 5 GHz 36-64 kanallarında AP yasak (NO-IR), bu yüzden varsayılan 2.4 GHz kanal 6.
+
 ## Gerçek drone'dan veri toplama (P1 / P0 girdisi)
 RALPH'ı proxy'ye bağla, bir süre video izle, sonra `rec/<zaman>/` altına bak:
 ```bash
