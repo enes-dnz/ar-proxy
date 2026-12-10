@@ -1,0 +1,82 @@
+// ar-proxy: Sky Lite drone ile GCS (RALPH) arasına giren AR vekili. PLAN.md / INTERFACES.md ile uyumlu.
+// Tek port: h2c gRPC + HTTP/1.1 REST + WebSocket(/ws/ext). Tarayıcı paneli YOK (istemci yerel gRPC uygulaması).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/config"
+	"sky/tools/ar-proxy/internal/grpcproxy"
+	"sky/tools/ar-proxy/internal/recorder"
+	"sky/tools/ar-proxy/internal/scene"
+)
+
+func main() {
+	cfg := config.Load()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rec, err := recorder.Open(cfg.RecDir)
+	if err != nil {
+		log.Fatalf("recorder: %v", err)
+	}
+	defer rec.Close()
+	log.Printf("kayıt: %s", rec.Dir())
+
+	sc, err := scene.Load(cfg.SceneCfg)
+	if err != nil {
+		log.Printf("sahne yüklenemedi (%v): boş sahne, araç yok", err)
+		sc = scene.New()
+	}
+	rec.Event("scene", map[string]any{"tags": sc.Tags, "car": sc.Car, "anchors": sc.AnchorsField()})
+
+	grpc := grpcproxy.New(cfg.Drone, rec)
+
+	relay := &camws.Relay{Drone: cfg.Drone}
+	relay.Handler = newCameraHandler(relay, cfg.Drone)
+	go relay.RunDrone(ctx)
+
+	mux := http.NewServeMux()
+	mux.Handle("/ws/ext", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "" {
+			relay.ServeHTTP(w, r)
+			return
+		}
+		grpc.ServeHTTP(w, r)
+	}))
+	mux.Handle("/", grpc)
+
+	srv := &http.Server{Addr: cfg.Listen, Handler: mux, Protocols: new(http.Protocols)}
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
+
+	go func() { // yerel durum ucu (dashboard değil)
+		m := http.NewServeMux()
+		m.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{
+				"drone": cfg.Drone, "grpc_active": grpc.Active.Load(), "requests": grpc.Requests.Load(),
+				"drone_streaming": relay.DroneStreaming.Load(),
+			})
+		})
+		log.Println(http.ListenAndServe(cfg.Status, m))
+	}()
+
+	go func() {
+		<-ctx.Done()
+		sh, c := context.WithTimeout(context.Background(), 3*time.Second)
+		defer c()
+		srv.Shutdown(sh)
+	}()
+	log.Printf("dinleniyor %s -> drone %s", cfg.Listen, cfg.Drone)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}

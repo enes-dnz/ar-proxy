@@ -1,0 +1,14 @@
+{
+  "_comment": "Saha çerçevesi: yerçekimine hizalı, sağ-elli, Z AŞAĞI (NED ile aynı eksenler), metre. Tag'ler cm doğrulukla ÖLÇÜLMÜŞ olmalı.",
+  "tags": [
+    { "id": 0, "pos": [-3.0, -4.0, -0.5], "size_m": 0.40 },
+    { "id": 1, "pos": [ 3.0, -4.0, -0.5], "size_m": 0.40 }
+  ],
+  "car": { "pos": [0.0, 0.0, -0.75], "yaw_deg": 0.0, "length_m": 4.5, "width_m": 1.8, "height_m": 1.5 },
+  "anchors": [
+    { "name": "front_left_wheel",  "local": [ 1.4, -0.8, 0.3] },
+    { "name": "front_right_wheel", "local": [ 1.4,  0.8, 0.3] },
+    { "name": "rear_left_wheel",   "local": [-1.4, -0.8, 0.3] },
+    { "name": "rear_right_wheel",  "local": [-1.4,  0.8, 0.3] }
+  ]
+}
