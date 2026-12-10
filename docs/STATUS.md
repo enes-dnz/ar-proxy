@@ -9,12 +9,12 @@ Araç görseli Unreal Engine ile üretilir.
 | h2c reverse proxy (RPC + metadata aynen) | var, testli |
 | `/ws/ext` köprüsü | **yeniden yazıldı:** RALPH başına 1:1 drone oturumu, başlıklar taşınır, camera-service dışı/tüketilmeyen mesaj bayt bayt geçer, ilk mesajlar kaybolmaz |
 | Ingest (pion WebRTC) + SEI okuma | var; **uçtan uca loopback testi geçiyor** (sahte drone → proxy → sahte RALPH, SEI özdeş). NACK/TWCC interceptor'ları eklendi, ICE adayları SDP'den önce gitmiyor |
-| Camera pose (AprilTag PnP) | **YOK** (arayüz var) |
-| Renderer (Unreal) | **YOK** (arayüz var) |
-| NVENC/encode + SEI kopyası | **YOK** (SEI yazma/okuma kodu var, encode yok) |
+| Camera pose (AprilTag PnP) | **var, worker içinde** (`tools/arworker`: PnP + Kalman/α-β filtre, güven kapısı). Sentetikte doğrulandı; gerçek kalibrasyon/kayıt yok |
+| Renderer (Unreal) | Unreal **YOK**; sahte kutu renderer var (aynı `draw` arayüzü) |
+| NVENC/encode + SEI kopyası | **var (libx264, CPU)**: worker encode eder, Go SEI'yi geri yazar, RTP paketler, PLI→FORCE_KEY. NVENC yok |
 | Scene manager | var: tag (yönlü, `facing_yaw_deg`), kamera intrinsics, ışık, araç modeli yolu, anchor |
 | Clock (CM4 ofseti) | **YOK** |
-| Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Hâlâ yok: kare başına poz, kompozit video (P2 ile) |
+| Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Worker açıkken `video_ar.h264` (kompozit) ve kare başına `pose` olayı da yazılır |
 | Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **kısmen:** proxy içi pay ölçülüyor (`/status` → `relay`, `scripts/status.sh`); uçtan uca (RALPH ekranı) proxy'li/proxysiz karşılaştırma elle yapılır, aşağıya bak |
 | Pembe: ToF sanal engel | kapsam dışı (sonra) |
 
@@ -67,3 +67,14 @@ Saha hazır olmadan, bilinen poza sahip sentetik kareler (`synth.py`) üzerinde 
   araç hatası jitter'ı ~5 px RMS (ham PnP, filtresiz). Yani P2'de poz filtresi (ve tag sayısı düşünce güven kapısı) şart.
 - Koplanar tag'ler az sayıda ve uzakta ikili poz belirsizliğine düşer; `pose_eval.py` önceki pozla süreklilik seçer.
 Gerçek kapı (YOLO'nun render'lı araçta tespiti) hâlâ açık: render + YOLO P0 adımı.
+
+## P2 iskeleti (2026-12-11): ayrıntı `docs/WORKER.md`
+- `internal/arworker` (soket protokolü, istemci, sahte worker), `internal/rtcrelay/process.go` (pass/active geçişi, SEI geri yazma,
+  paketleme, düşüş→pass), `tools/arworker` (Python worker: PyAV decode/encode, poz, filtre, kutu renderer). `AR_WORKER` boşsa P1.
+- Testler (`go test -tags pion ./...`): sahte worker ile SEI özdeşliği, worker çökünce pass-through, geç başlayan worker, GERÇEK H.264 ->
+  Python worker -> RTP -> ffmpeg decode (`-xerror`), Go istemci <-> Python worker bayt uyumu.
+- Bulgu: `CORNER_REFINE_APRILTAG` 1 CPU'da 50-90 ms/kare; `SUBPIX` ~3 ms ve sentetikte filtreyle jitter 6.96 -> 0.81 px (medyan hata 1.75 -> 2.99 px).
+  Worker toplamı ~6 ms. Varsayılan subpix; gerçek kayıtta apriltag ile karşılaştır.
+- Sentetik poz filtresi: sabit α'lı SLERP hareketli kamerada ~13 px bias yaptı; dönüş α-β (açısal hızlı) filtreye çevrildi.
+- Hâlâ yok: Unreal renderer, Clock ofseti (SEI `ts_mono_ns` ve `t_wall_ns` kayıtta var, mutlak ofset için drone saat RPC'si gerekir),
+  gerçek kalibrasyon, gerçek tag'li video, P0 kapısı (YOLO), uçtan uca ≤ 80 ms ölçümü, P4.
