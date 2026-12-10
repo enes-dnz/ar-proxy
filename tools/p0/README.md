@@ -14,9 +14,12 @@ python3 pose_eval.py --frames /tmp/s/frames --truth /tmp/s/truth.json --scene ..
 python3 pose_eval.py --video ../../rec/<zaman>/video.h264   # gerçek kayıt (truth yok: reproj + jitter)
 ```
 
-Tag basımı: A4 yazıcı kenarı basmaz; her tag 4 sayfaya bölünür, sayfalar 10 mm bindirilir. Sayfaları
-siyah kenarlar hizalanacak şekilde üst üste yapıştırıp fazlayı kes, siyah karenin kenarını cetvelle ölç
-ve `scene.json`'a `size_m` olarak o değeri yaz. Yazdırırken ölçeklemeyi kapat.
+Tag basımı: A4 yazıcı kenarı basmaz (PDF'te 5 mm beyaz kenar vardır); her tag 4 sayfaya bölünür, içerik 10 mm bindirilir.
+1. %100 / "gerçek boyut" yazdır (sığdır/ölçekle KAPALI).
+2. Soldan veya üstten komşusu olan sayfalarda gri KES çizgisi var: çizginin dışındaki beyaz kenarı kes.
+3. Komşu sayfadaki gri HİZA çizgisine kesik kenarı oturt, desen/siyah kenarlar hizalı olsun, bantla.
+4. Sert, düz bir levhaya (köpük levha, MDF) yapıştır; kıvrık kâğıt poz hatası yapar.
+5. Siyah karenin kenarını cetvelle ölç, `scene.json` `size_m`'e yaz.
 
 Bilinen sınırlar:
 - `synth.py` mercek bozulması çizmez ve tag'ler yalnızca dikey (duvar) yüzeylerdedir (`facing_yaw_deg`).
