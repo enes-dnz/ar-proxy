@@ -18,6 +18,7 @@ import (
 	"github.com/pion/webrtc/v4/pkg/media"
 
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/latency"
 	"sky/tools/ar-proxy/internal/rtcrelay"
 	"sky/tools/ar-proxy/internal/sei"
 )
@@ -277,6 +278,9 @@ func (r *ralphClient) expectFrames(n int) {
 	}
 }
 
+// testStats: ölçüm testi için; nil ise röle ölçüm yapmaz.
+var testStats *latency.Stats
+
 func newProxy(t *testing.T) *httptest.Server {
 	return newProxyOpts(t, false, new(atomic.Int32), nil, nil)
 }
@@ -291,6 +295,7 @@ func newProxyOpts(t *testing.T, repeatStatus bool, offers *atomic.Int32, onAU fu
 				t.Fatal(err)
 			}
 			h.OnAU, h.OnEvent = onAU, onEvent
+			h.Stats = testStats
 			return h
 		},
 	}
@@ -352,5 +357,32 @@ func TestRelayOnAUAndEvents(t *testing.T) {
 	}
 	if !kinds["drone_track"] || !kinds["sdp"] {
 		t.Fatalf("tanı olayları eksik: %v", kinds)
+	}
+}
+
+// Ölçüm: akış sürerken paket/AU/SEI örnekleri toplanmalı ve değerler makul olmalı (loopback).
+func TestRelayStats(t *testing.T) {
+	testStats = latency.New()
+	t.Cleanup(func() { testStats = nil })
+	st := testStats
+	px := newProxyOpts(t, false, new(atomic.Int32), func(au []byte) {
+		if s, ok := sei.Parse(au); ok {
+			st.SEI(time.Now(), s.TsMonoNs)
+		}
+	}, nil)
+	r := newRalph(t, px.URL)
+	r.expectFrames(8)
+	snap := st.Snapshot()
+	if snap.Pkts == 0 || snap.AUs < 8 {
+		t.Fatalf("örnek yok: %+v", snap)
+	}
+	if snap.PktResidenceUs.N == 0 || snap.PktResidenceUs.P99 <= 0 || snap.PktResidenceUs.P99 > 50_000 {
+		t.Fatalf("paket kalış süresi makul değil (loopback'te <50 ms olmalı): %+v", snap.PktResidenceUs)
+	}
+	if snap.OnAUUs.N == 0 || snap.AUIntervalMs.N == 0 || snap.OWDRelMs.N == 0 {
+		t.Fatalf("OnAU/AU aralığı/SEI örneği yok: %+v", snap)
+	}
+	if snap.LostPkts != 0 {
+		t.Fatalf("loopback'te kayıp olmamalı: %d", snap.LostPkts)
 	}
 }

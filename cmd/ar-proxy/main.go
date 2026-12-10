@@ -61,10 +61,14 @@ func main() {
 	go func() { // yerel durum ucu (dashboard değil)
 		m := http.NewServeMux()
 		m.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
-			json.NewEncoder(w).Encode(map[string]any{
+			enc := json.NewEncoder(w)
+			enc.SetIndent("", "  ")
+			enc.Encode(map[string]any{
 				"drone": cfg.Drone, "grpc_active": grpc.Active.Load(), "requests": grpc.Requests.Load(),
 				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
 				"video_aus": videoAUs.Load(), "video_aus_with_sei": seiAUs.Load(),
+				"rec_video_dropped": rec.VideoDropped(), "rec_event_dropped": rec.EventDropped(),
+				"relay": relayStats.Snapshot(),
 			})
 		})
 		log.Println(http.ListenAndServe(cfg.Status, m))

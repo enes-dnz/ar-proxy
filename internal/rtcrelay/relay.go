@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -19,6 +20,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/latency"
 )
 
 type Signaler interface {
@@ -49,6 +51,8 @@ type Relay struct {
 	OnAU func(au []byte)
 	// OnEvent (opsiyonel): tanılama olayları (codec/fmtp, SDP). kind: drone_track | sdp
 	OnEvent func(kind string, data any)
+	// Stats (opsiyonel, nil güvenli): paket/AU gecikme ve kayıp ölçümü (/status). RTP yolu değişmez.
+	Stats *latency.Stats
 
 	mu       sync.Mutex
 	api      *webrtc.API
@@ -274,19 +278,27 @@ func (r *Relay) startDrone() {
 			if err != nil {
 				return
 			}
+			tIn := time.Now()
 			_ = local.WriteRTP(pkt)
-			if r.OnAU == nil {
-				continue
-			}
+			r.Stats.Packet(tIn, time.Now())                 // proxy içi kalış süresi (nil güvenli)
 			if haveSeq && pkt.SequenceNumber != lastSeq+1 { // kayıp: yarım AU'yu at
+				r.Stats.Gap(pkt.SequenceNumber - lastSeq - 1)
 				au, depkt = nil, codecs.H264Packet{}
 			}
 			lastSeq, haveSeq = pkt.SequenceNumber, true
+			if pkt.Marker {
+				r.Stats.AU(tIn)
+			}
+			if r.OnAU == nil {
+				continue
+			}
 			if b, err := depkt.Unmarshal(pkt.Payload); err == nil {
 				au = append(au, b...)
 			}
 			if pkt.Marker && len(au) > 0 {
+				t0 := time.Now()
 				r.OnAU(au)
+				r.Stats.OnAU(time.Since(t0)) // OnAU bu goroutine'i tıkıyorsa burada görünür
 				au = nil
 			}
 		}

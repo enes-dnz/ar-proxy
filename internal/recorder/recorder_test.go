@@ -40,3 +40,79 @@ func TestEventsFlushedWithoutClose(t *testing.T) {
 		t.Fatalf("kayıt diske ulaşmadı: %q", b)
 	}
 }
+
+// Video() disk ne kadar yavaş olursa olsun bloklanmamalı; kuyruk taşarsa AU atılıp sayılmalı.
+func TestVideoNeverBlocks(t *testing.T) {
+	r, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Kuyruk kapasitesinin çok üstünde AU'yu arka arkaya ver.
+	start := time.Now()
+	au := make([]byte, 64<<10)
+	for i := 0; i < videoQueueLen*8; i++ {
+		r.Video(au)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Video() bloklandı: %v", d)
+	}
+	r.Close()
+}
+
+// Kuyruk dolu ve yazıcı yokken: AU atılır, sayaç artar, Video() anında döner.
+func TestVideoDropsWhenQueueFull(t *testing.T) {
+	r := &Recorder{vq: make(chan []byte, 2)} // yazıcı goroutine'i yok
+	for i := 0; i < 5; i++ {
+		r.Video([]byte{byte(i)})
+	}
+	if got := r.VideoDropped(); got != 3 {
+		t.Fatalf("dropped=%d, 3 olmalı", got)
+	}
+}
+
+// Sıra korunmalı, Close kuyruğu boşaltmalı (hiç düşmeden).
+func TestVideoOrderAndDrainOnClose(t *testing.T) {
+	r, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	for i := 0; i < 200; i++ {
+		au := []byte{0, 0, 0, 1, byte(i), byte(i >> 1)}
+		want = append(want, au...)
+		r.Video(au)
+	}
+	r.Close()
+	got, _ := os.ReadFile(filepath.Join(r.Dir(), "video.h264"))
+	if string(got) != string(want) {
+		t.Fatalf("video kaydı bozuk: %d bayt yazıldı, %d beklenirdi (dropped=%d)", len(got), len(want), r.VideoDropped())
+	}
+}
+
+// Close'dan sonra ve Close ile yarışan Video()/Event() çağrıları panik yapmamalı.
+func TestCloseRacesWithWriters(t *testing.T) {
+	r, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					r.Video([]byte{1, 2, 3})
+					r.Event("x", 1)
+				}
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	r.Close()
+	r.Video([]byte{9})
+	r.Event("late", 1)
+	close(done)
+	r.Close() // tekrar çağrı zararsız
+}

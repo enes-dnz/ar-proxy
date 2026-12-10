@@ -5,6 +5,7 @@ package main
 import (
 	"log"
 	"net"
+	"time"
 
 	"sky/tools/ar-proxy/internal/camws"
 	"sky/tools/ar-proxy/internal/recorder"
@@ -26,12 +27,14 @@ func newCameraHandlers(droneAddr string, rec *recorder.Recorder) func(*camws.Ses
 			log.Printf("rtcrelay: %v (oturum saf aktarımla devam eder)", err)
 			return nil
 		}
+		r.Stats = relayStats
 		r.OnAU = func(au []byte) {
 			videoAUs.Add(1)
-			if _, ok := sei.Parse(au); ok {
+			if st, ok := sei.Parse(au); ok {
 				seiAUs.Add(1)
+				relayStats.SEI(time.Now(), st.TsMonoNs)
 			}
-			rec.Video(au)
+			rec.Video(au) // asla bloklanmaz; kuyruk taşarsa rec_video_dropped artar
 		}
 		r.OnEvent = rec.Event
 		return r
