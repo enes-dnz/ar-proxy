@@ -4,6 +4,7 @@ package rtcrelay_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -19,8 +20,10 @@ import (
 
 	"sky/tools/ar-proxy/internal/arworker"
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/gate"
 	"sky/tools/ar-proxy/internal/rtcrelay"
 	"sky/tools/ar-proxy/internal/sei"
+	"sky/tools/ar-proxy/internal/viewer"
 )
 
 // trackListener kabul edilen bağlantıları izler: worker çökmesini (hepsini kapat) taklit etmek için.
@@ -261,5 +264,133 @@ func TestRealH264ThroughPythonWorker(t *testing.T) {
 	// 3) Worker hattı gerçekten kullanıldı: çıkış sayacı + poz meta
 	if ps.Active.Load() != 1 || ps.Outputs.Load() < 60 {
 		t.Fatalf("worker hattı aktif değil: %+v", ps.Snapshot())
+	}
+}
+
+// Gecikme kapısı düzeneği: AYNI sahte drone'a doğrudan ve proxy üzerinden iki izleyici; SEI ts ile eşleşen kare başına
+// varış farkı proxy'nin (loopback'te ihmal edilebilir) eklediği gecikmedir. Worker açıkken de eşleşme korunur (SEI geri yazılır).
+func pairedGate(t *testing.T, dial func(arworker.Handlers) (*arworker.Client, error), ps *rtcrelay.ProcStats) gate.Verdict {
+	drone := fakeDrone(t, false, new(atomic.Int32))
+	rl := &camws.Relay{
+		Drone: strings.TrimPrefix(drone.URL, "http://"),
+		NewHandler: func(s *camws.Session) camws.Handler {
+			h, err := rtcrelay.New(s, "127.0.0.1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.DialWorker, h.ProcStats = dial, ps
+			return h
+		},
+	}
+	px := httptest.NewServer(rl)
+	t.Cleanup(px.Close)
+
+	var mu sync.Mutex
+	var d, p []gate.Arrival
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := func(url string, dst *[]gate.Arrival) {
+		go viewer.Run(ctx, viewer.Config{URL: url, Loopback: true, OnAU: func(a viewer.AU) {
+			if a.HasSEI {
+				mu.Lock()
+				*dst = append(*dst, gate.Arrival{TsMonoNs: a.Stamp.TsMonoNs, At: a.Arrival})
+				mu.Unlock()
+			}
+		}})
+	}
+	run("ws"+strings.TrimPrefix(drone.URL, "http"), &d)
+	run("ws"+strings.TrimPrefix(px.URL, "http"), &p)
+	waitFor(t, "iki izleyici de kare aldı", func() bool { mu.Lock(); defer mu.Unlock(); return len(d) >= 60 && len(p) >= 60 })
+	cancel()
+	mu.Lock()
+	defer mu.Unlock()
+	return gate.Pair(d, p, 80, 2)
+}
+
+func TestLatencyGatePairedPassthrough(t *testing.T) {
+	v := pairedGate(t, nil, nil)
+	if v.Result == "NO_DATA" || v.Matched < 10 {
+		t.Fatalf("eşleşme yok: %+v", v)
+	}
+	if v.AddedMs.P95 > 80 || v.Result == "FAIL" {
+		t.Fatalf("loopback'te P1 eklenen gecikme beklenmedik: %+v", v)
+	}
+	t.Logf("P1 eşli: eşleşen=%d P50=%.1f P95=%.1f ms sonuç=%s", v.Matched, v.AddedMs.P50, v.AddedMs.P95, v.Result)
+}
+
+func TestLatencyGatePairedWithWorker(t *testing.T) {
+	_, dial := startFakeWorker(t)
+	ps := rtcrelay.NewProcStats()
+	v := pairedGate(t, dial, ps)
+	if ps.Outputs.Load() == 0 {
+		t.Fatalf("worker hattı kullanılmadı: %+v", ps.Snapshot())
+	}
+	if v.Matched < 10 || v.Result == "FAIL" {
+		t.Fatalf("worker açıkken eşleşme/gecikme: %+v", v)
+	}
+	t.Logf("P2(sahte worker) eşli: eşleşen=%d P50=%.1f P95=%.1f ms sonuç=%s", v.Matched, v.AddedMs.P50, v.AddedMs.P95, v.Result)
+}
+
+// Gerçek Python worker ile eşli ölçüm: gerçek H.264, gerçek decode/poz/encode. Sandbox (1 vCPU) sayısı; gerçek makinede ölç.
+func TestLatencyGatePairedRealWorker(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 yok")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg yok")
+	}
+	if exec.Command(py, "-c", "import av, cv2, numpy").Run() != nil {
+		t.Skip("python av/cv2/numpy yok")
+	}
+	root, _ := filepath.Abs("../..")
+	raw, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25", "-frames:v", "40",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-x264-params", "keyint=20:min-keyint=20:bframes=0:aud=1:repeat-headers=1",
+		"-f", "h264", "pipe:1").Output()
+	if err != nil {
+		t.Skipf("ffmpeg: %v", err)
+	}
+	var aus [][]byte
+	var idx []int
+	for i := 0; i+4 < len(raw); i++ {
+		if raw[i] == 0 && raw[i+1] == 0 && raw[i+2] == 0 && raw[i+3] == 1 && raw[i+4]&0x1f == 9 {
+			idx = append(idx, i)
+		}
+	}
+	for k, s := range idx {
+		e := len(raw)
+		if k+1 < len(idx) {
+			e = idx[k+1]
+		}
+		aus = append(aus, raw[s:e])
+	}
+	sock := filepath.Join(t.TempDir(), "w.sock")
+	cmd := exec.Command(py, filepath.Join(root, "tools/arworker/worker.py"), "--listen", sock)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	for i := 0; i < 100; i++ {
+		if c, err := net.Dial("unix", sock); err == nil {
+			c.Close()
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	scene, _ := os.ReadFile(filepath.Join(root, "scene.example.json"))
+	dial := func(h arworker.Handlers) (*arworker.Client, error) {
+		return arworker.Dial("unix", sock, arworker.Hello{FPS: 30, BitrateKbps: 1500, GOP: 20, Scene: scene}, h, 5*time.Second)
+	}
+	droneAU = func(seq uint32) []byte { return aus[(seq-1)%uint32(len(aus))] }
+	t.Cleanup(func() { droneAU = nil })
+	ps := rtcrelay.NewProcStats()
+	v := pairedGate(t, dial, ps)
+	if ps.Outputs.Load() < 30 || v.Matched < 10 {
+		t.Fatalf("worker hattı/eşleşme yetersiz: %+v %+v", ps.Snapshot(), v)
+	}
+	t.Logf("P2(GERÇEK worker, sandbox 1 vCPU) eşli: eşleşen=%d P50=%.1f P95=%.1f ms sonuç=%s | worker_total_ms=%+v",
+		v.Matched, v.AddedMs.P50, v.AddedMs.P95, v.Result, ps.TotalMs.Summary())
+	if v.Result == "FAIL" {
+		t.Fatalf("%+v", v)
 	}
 }
