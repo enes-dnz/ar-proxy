@@ -35,11 +35,12 @@ Her AU_IN için tam bir AU_OUT döner (DROPPED dahil), aynı sırayla. Encoder B
 - Kayıt: `video_ar.h264` (işlenmiş akış, ilk kullanımda oluşur) + `events.jsonl` içinde kare başına `pose` olayı.
 
 ## Ayarlar
-`AR_WORKER` (yol ya da `tcp:h:p`), `AR_ENC_KBPS` (1500), `AR_ENC_GOP` (25), `AR_FPS` (25). `/status` → `worker`
+`AR_WORKER` (yol ya da `tcp:h:p`), `AR_ENC_KBPS` (1500), `AR_ENC_GOP` (25), `AR_FPS` (25), `AR_CLOCKSYNC_S` (2; 0 = kapalı), `AR_PROBE_HEADERS`.
+Worker tarafı: `AR_ENCODER=auto|libx264|h264_nvenc`, `AR_DECODER=auto|h264|h264_cuvid`, `AR_TAG_REFINE`. READY yanıtı SEÇİLEN backend'i bildirir. `/status` → `worker`
 (`active_sessions, submitted, outputs, queue_drop, fallbacks, need_key, pose_ok/held, no_pose, worker_total_ms, submit_to_out_ms`).
 
 ## Bilinen riskler (gerçek RALPH ile doğrulanmadı)
 1. Pass→active geçişinde SPS/PPS değişir (drone High/640x360, libx264 çıkışı farklı SPS). MediaCodec'in aynı çözünürlükte
    satır-içi SPS değişimini kaldırması beklenir ama RALPH'ta denenmedi.
-2. libx264 CPU encode; NVENC/NVDEC planı (PLAN.md) henüz yok. Sandbox ölçümü: worker ~6 ms/kare (640x360).
-3. Uçtan uca ≤ 80 ms kapısı hâlâ gerçek drone + RALPH ekranıyla ölçülmeli (STATUS.md).
+2. NVENC/NVDEC kodu var (açılamazsa libx264/h264'e düşer, loglanır) ama GPU'lu makinede HİÇ çalıştırılmadı. Sandbox CPU: 360p encode 1.7 ms, 1080p 13.7 ms; `bench_codec.py`.
+3. ≤ 80 ms kapısı gerçek drone ile ölçülmedi: `docs/LATENCY_GATE.md` (`ar-probe`).

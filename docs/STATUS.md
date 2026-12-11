@@ -11,7 +11,7 @@ Araç görseli Unreal Engine ile üretilir.
 | Ingest (pion WebRTC) + SEI okuma | var; **uçtan uca loopback testi geçiyor** (sahte drone → proxy → sahte RALPH, SEI özdeş). NACK/TWCC interceptor'ları eklendi, ICE adayları SDP'den önce gitmiyor |
 | Camera pose (AprilTag PnP) | **var, worker içinde** (`tools/arworker`: PnP + Kalman/α-β filtre, güven kapısı). Sentetikte doğrulandı; gerçek kalibrasyon/kayıt yok |
 | Renderer (Unreal) | Unreal **YOK**; sahte kutu renderer var (aynı `draw` arayüzü) |
-| NVENC/encode + SEI kopyası | **var (libx264, CPU)**: worker encode eder, Go SEI'yi geri yazar, RTP paketler, PLI→FORCE_KEY. NVENC yok |
+| NVENC/encode + SEI kopyası | **var (libx264, CPU)**: worker encode eder, Go SEI'yi geri yazar, RTP paketler, PLI→FORCE_KEY. NVENC kodu var (seçilebilir, otomatik geri düşüş), GPU'da denenmedi |
 | Scene manager | var: tag (yönlü, `facing_yaw_deg`), kamera intrinsics, ışık, araç modeli yolu, anchor |
 | Clock (CM4 ofseti) | **YOK** |
 | Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Worker açıkken `video_ar.h264` (kompozit) ve kare başına `pose` olayı da yazılır |
@@ -76,5 +76,9 @@ Gerçek kapı (YOLO'nun render'lı araçta tespiti) hâlâ açık: render + YOLO
 - Bulgu: `CORNER_REFINE_APRILTAG` 1 CPU'da 50-90 ms/kare; `SUBPIX` ~3 ms ve sentetikte filtreyle jitter 6.96 -> 0.81 px (medyan hata 1.75 -> 2.99 px).
   Worker toplamı ~6 ms. Varsayılan subpix; gerçek kayıtta apriltag ile karşılaştır.
 - Sentetik poz filtresi: sabit α'lı SLERP hareketli kamerada ~13 px bias yaptı; dönüş α-β (açısal hızlı) filtreye çevrildi.
-- Hâlâ yok: Unreal renderer, Clock ofseti (SEI `ts_mono_ns` ve `t_wall_ns` kayıtta var, mutlak ofset için drone saat RPC'si gerekir),
-  gerçek kalibrasyon, gerçek tag'li video, P0 kapısı (YOLO), uçtan uca ≤ 80 ms ölçümü, P4.
+- Saat ofseti (2026-12-11): `internal/clocksync`, `GetSyncData(ts_mono_ns=0)` yanıtındaki sunucu "şimdi"si ile NTP tarzı ofset (±RTT/2, drift izli).
+  `/status` `clock`, `capture_to_proxy_in/out_ms`, kayıtta `clock` olayı.
+- Gecikme kapısı: `ar-probe pair|run|compare` (`docs/LATENCY_GATE.md`). Loopback sahte drone ile eşli ölçüm: P1 P95 ~10 ms, gerçek Python worker
+  ile P95 ~15 ms (1 vCPU, yalnızca düzeneğin çalıştığının kanıtı; gerçek ölçüm drone ile).
+- Codec: `AR_ENCODER`/`AR_DECODER` (NVENC/NVDEC seçilebilir, açılamazsa CPU'ya düşer). CPU libx264 ultrafast, 1 vCPU: 640x360 1.7 ms, 1280x720 6.9 ms, 1920x1080 13.7 ms.
+- Hâlâ yok: Unreal renderer, gerçek kalibrasyon, gerçek tag'li video, P0 kapısı (YOLO), gerçek drone ile ≤ 80 ms ölçümü, NVENC'in GPU'da doğrulanması, P4.

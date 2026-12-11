@@ -33,6 +33,12 @@ from renderer import BoxRenderer  # noqa: E402
 # Köşe inceltme: "subpix" gerçek zamanlıdır (~3 ms/kare, 640x360); "apriltag" daha hassas ama ~15-30x yavaş
 # (1 CPU'da ~50-90 ms/kare: gecikme bütçesini yer). tools/arworker/selftest.py ile karşılaştır.
 TAG_REFINE = os.environ.get("AR_TAG_REFINE", "subpix")
+# Codec backend'i: AR_ENCODER=auto|libx264|h264_nvenc, AR_DECODER=auto|h264|h264_cuvid.
+# auto: encoder için NVENC açılabiliyorsa NVENC, değilse libx264; decoder için CPU h264 (640x360'ta ~0.6 ms; NVDEC'in
+# PCIe kopyası bu çözünürlükte kazandırmaz, 1080p+ için AR_DECODER=h264_cuvid dene: bench_codec.py ile ölç).
+# Seçilen backend açılamazsa (sürücü yok, NVENC oturum sınırı...) libx264/h264'e düşer ve loglanır.
+ENCODER_PREF = os.environ.get("AR_ENCODER", "auto")
+DECODER_PREF = os.environ.get("AR_DECODER", "auto")
 PROTO = 1
 T_HELLO, T_READY, T_AU_IN, T_AU_OUT, T_FORCE_KEY, T_NEED_KEY, T_SCENE = 1, 2, 3, 4, 5, 6, 7
 F_KEY, F_DISCONT, F_DROPPED = 1, 2, 4
@@ -46,6 +52,89 @@ def make_detector(family, refine=None):
                                 "none": cv2.aruco.CORNER_REFINE_NONE}[refine]
     p.aprilTagQuadDecimate = 1.0
     return cv2.aruco.ArucoDetector(sf.tag_family_dict(family), p)
+
+
+def encoder_options(name, gop):
+    if name == "h264_nvenc":
+        # p1 = en hızlı, tune ll = düşük gecikme, B-kare/lookahead yok, forced-idr: pict_type=I gerçek IDR üretir.
+        return {"preset": "p1", "tune": "ll", "zerolatency": "1", "rc": "cbr", "delay": "0", "rc-lookahead": "0",
+                "forced-idr": "1", "profile": "high"}
+    return {"preset": "ultrafast", "tune": "zerolatency", "profile": "high",
+            "x264-params": f"repeat-headers=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:aud=0:sliced-threads=1"}
+
+
+def open_encoder(name, w, h, fps, kbps, gop):
+    ctx = av.CodecContext.create(name, "w")
+    ctx.width, ctx.height, ctx.pix_fmt = w, h, "yuv420p"
+    ctx.time_base, ctx.framerate = Fraction(1, fps), Fraction(fps, 1)
+    ctx.bit_rate = kbps * 1000
+    ctx.max_b_frames = 0
+    ctx.gop_size = gop
+    ctx.options = encoder_options(name, gop)
+    ctx.open()
+    return ctx
+
+
+_probe_cache = {}
+
+
+def probe_encoder(name):
+    """name gerçekten çalışıyor mu (açıl + birkaç kare encode et). Sonuç süreç boyunca önbelleğe alınır."""
+    if name not in _probe_cache:
+        try:
+            ctx = open_encoder(name, 256, 144, 25, 500, 25)
+            n = 0
+            for i in range(4):
+                f = av.VideoFrame.from_ndarray(np.full((144, 256, 3), 40 * i, np.uint8), format="bgr24")
+                f.pts = i
+                n += len(ctx.encode(f))
+            n += len(ctx.encode(None))
+            _probe_cache[name] = (n > 0, "" if n > 0 else "çıktı üretmedi")
+        except Exception as e:  # PyAV'de FFmpegError, PermissionError (NVENC sürücüsüz) vb. ayrı sınıflardan gelir
+            _probe_cache[name] = (False, f"{type(e).__name__}: {e}")
+    return _probe_cache[name]
+
+
+def probe_decoder(name):
+    key = "dec:" + name
+    if key not in _probe_cache:
+        try:
+            enc = open_encoder("libx264", 256, 144, 25, 500, 25)
+            data = b""
+            for i in range(3):
+                f = av.VideoFrame.from_ndarray(np.full((144, 256, 3), 40 * i, np.uint8), format="bgr24")
+                f.pts = i
+                data += b"".join(bytes(p) for p in enc.encode(f))
+            data += b"".join(bytes(p) for p in enc.encode(None))
+            dec = av.CodecContext.create(name, "r")
+            ok = bool(dec.decode(av.Packet(data)))
+            _probe_cache[key] = (ok, "" if ok else "kare üretmedi")
+        except Exception as e:
+            _probe_cache[key] = (False, f"{type(e).__name__}: {e}")
+    return _probe_cache[key]
+
+
+def choose_encoder(pref=None, log=print):
+    pref = pref or ENCODER_PREF
+    cands = ["h264_nvenc", "libx264"] if pref == "auto" else [pref] + (["libx264"] if pref != "libx264" else [])
+    for c in cands:
+        ok, why = probe_encoder(c)
+        if ok:
+            return c
+        if pref != "auto" or c != "libx264":
+            log(f"[worker] encoder {c} kullanılamıyor ({why}); sıradakine geçiliyor")
+    return "libx264"
+
+
+def choose_decoder(pref=None, log=print):
+    pref = pref or DECODER_PREF
+    if pref in ("auto", "h264"):
+        return "h264"
+    ok, why = probe_decoder(pref)
+    if ok:
+        return pref
+    log(f"[worker] decoder {pref} kullanılamıyor ({why}); CPU h264'e dönülüyor")
+    return "h264"
 
 
 def read_exact(sock, n):
@@ -80,6 +169,7 @@ class Session:
         self.sock, self.log = sock, log
         self.renderer = renderer_factory()
         self.dec = None
+        self.dec_name, self.enc_name = "h264", "libx264"
         self.enc = None
         self.enc_pts = 0
         self.enc_ids = {}
@@ -115,23 +205,24 @@ class Session:
         return True
 
     def new_decoder(self):
-        ctx = av.CodecContext.create("h264", "r")
-        ctx.thread_type = "SLICE"
-        ctx.options = {"flags": "low_delay"}
+        ctx = av.CodecContext.create(self.dec_name, "r")
+        if self.dec_name == "h264":
+            ctx.thread_type = "SLICE"
+            ctx.options = {"flags": "low_delay"}
         self.dec = ctx
 
     def new_encoder(self, w, h):
-        ctx = av.CodecContext.create("libx264", "w")
         fps = int(self.hello.get("fps") or 25)
-        ctx.width, ctx.height, ctx.pix_fmt = w, h, "yuv420p"
-        ctx.time_base, ctx.framerate = Fraction(1, fps), Fraction(fps, 1)
-        ctx.bit_rate = int(self.hello.get("bitrate_kbps") or 1500) * 1000
-        ctx.max_b_frames = 0
+        kbps = int(self.hello.get("bitrate_kbps") or 1500)
         gop = int(self.hello.get("gop") or fps)
-        ctx.gop_size = gop
-        ctx.options = {"preset": "ultrafast", "tune": "zerolatency", "profile": "high",
-                       "x264-params": f"repeat-headers=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:aud=0:sliced-threads=1"}
-        ctx.open()
+        try:
+            ctx = open_encoder(self.enc_name, w, h, fps, kbps, gop)
+        except Exception as e:  # NVENC oturum sınırı / çözünürlük sınırı gibi çalışma anı hataları
+            if self.enc_name == "libx264":
+                raise
+            self.log(f"[worker] {self.enc_name} {w}x{h} açılamadı ({type(e).__name__}: {e}); libx264'e düşülüyor")
+            self.enc_name = "libx264"
+            ctx = open_encoder("libx264", w, h, fps, kbps, gop)
         self.enc, self.enc_pts, self.enc_ids = ctx, 0, {}
 
     # --- ana döngü -----------------------------------------------------------------------------------------
@@ -144,7 +235,8 @@ class Session:
             raise ValueError(f"protokol uyuşmazlığı: {self.hello.get('proto')}")
         if self.hello.get("scene"):
             self.load_scene(self.hello["scene"])
-        write_frame(self.sock, T_READY, json.dumps({"proto": PROTO, "decoder": "libavcodec-h264", "encoder": "libx264",
+        self.enc_name, self.dec_name = choose_encoder(log=self.log), choose_decoder(log=self.log)
+        write_frame(self.sock, T_READY, json.dumps({"proto": PROTO, "decoder": self.dec_name, "encoder": self.enc_name,
                                                     "renderer": getattr(self.renderer, "name", "?")}).encode())
         while True:
             typ, body = read_frame(self.sock)
@@ -272,13 +364,16 @@ def make_server(listen, renderer_factory=BoxRenderer):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--listen", default="/tmp/ar-worker.sock", help="unix soket yolu ya da tcp:host:port")
+    ap.add_argument("--encoder", choices=["auto", "libx264", "h264_nvenc"], help="encoder (varsayılan: AR_ENCODER ya da auto)")
+    ap.add_argument("--decoder", choices=["auto", "h264", "h264_cuvid"], help="decoder (varsayılan: AR_DECODER ya da auto)")
     ap.add_argument("--tag-refine", choices=["subpix", "apriltag", "none"], help="köşe inceltme (varsayılan: AR_TAG_REFINE ya da subpix)")
     a = ap.parse_args()
+    global TAG_REFINE, ENCODER_PREF, DECODER_PREF
     if a.tag_refine:
-        global TAG_REFINE
         TAG_REFINE = a.tag_refine
+    ENCODER_PREF, DECODER_PREF = a.encoder or ENCODER_PREF, a.decoder or DECODER_PREF
     srv = make_server(a.listen)
-    print(f"[worker] dinleniyor {a.listen} (renderer=box)", flush=True)
+    print(f"[worker] dinleniyor {a.listen} (renderer=box, encoder={choose_encoder()}, decoder={choose_decoder()})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
