@@ -87,6 +87,10 @@ type Stats struct {
 	OnAUUs         *Series
 	AUIntervalMs   *Series
 	OWDRelMs       *Series
+	// Mutlak (clocksync ofsetiyle): drone'da yakalanma -> proxy'ye tam AU girişi / proxy'den (işlenmiş) AU çıkışı, ms.
+	CapToInMs  *Series
+	CapToOutMs *Series
+	CapBad     atomic.Uint64 // ofset belirsiz/saçma (negatif ya da >10 sn) olduğu için atılan örnek
 
 	Pkts     atomic.Uint64
 	LostPkts atomic.Uint64
@@ -104,6 +108,8 @@ func New() *Stats {
 		OnAUUs:         NewSeries(1024),
 		AUIntervalMs:   NewSeries(1024),
 		OWDRelMs:       NewSeries(1024),
+		CapToInMs:      NewSeries(1024),
+		CapToOutMs:     NewSeries(1024),
 	}
 }
 
@@ -171,6 +177,31 @@ func (s *Stats) SEI(arrival time.Time, tsMonoNs int64) {
 	s.OWDRelMs.Add(d - min)
 }
 
+func (s *Stats) cap(ser *Series, ms float64) {
+	if s == nil {
+		return
+	}
+	if ms < -50 || ms > 10_000 {
+		s.CapBad.Add(1)
+		return
+	}
+	ser.Add(ms)
+}
+
+// CaptureIn: yakalanma -> proxy'ye giriş (ms, clocksync ofsetiyle hesaplanmış).
+func (s *Stats) CaptureIn(ms float64) {
+	if s != nil {
+		s.cap(s.CapToInMs, ms)
+	}
+}
+
+// CaptureOut: yakalanma -> proxy'den çıkış (ms). P1'de girişe çok yakın, worker açıkken worker süresini de içerir.
+func (s *Stats) CaptureOut(ms float64) {
+	if s != nil {
+		s.cap(s.CapToOutMs, ms)
+	}
+}
+
 // Snapshot /status için.
 type Snapshot struct {
 	Pkts           uint64  `json:"pkts"`
@@ -180,6 +211,9 @@ type Snapshot struct {
 	OnAUUs         Summary `json:"on_au_us"`
 	AUIntervalMs   Summary `json:"au_interval_ms"`
 	OWDRelMs       Summary `json:"owd_rel_ms"`
+	CapToInMs      Summary `json:"capture_to_proxy_in_ms"`
+	CapToOutMs     Summary `json:"capture_to_proxy_out_ms"`
+	CapBad         uint64  `json:"capture_samples_dropped"`
 }
 
 func (s *Stats) Snapshot() Snapshot {
@@ -190,5 +224,6 @@ func (s *Stats) Snapshot() Snapshot {
 		Pkts: s.Pkts.Load(), LostPkts: s.LostPkts.Load(), AUs: s.AUs.Load(),
 		PktResidenceUs: s.PktResidenceUs.Summary(), OnAUUs: s.OnAUUs.Summary(),
 		AUIntervalMs: s.AUIntervalMs.Summary(), OWDRelMs: s.OWDRelMs.Summary(),
+		CapToInMs: s.CapToInMs.Summary(), CapToOutMs: s.CapToOutMs.Summary(), CapBad: s.CapBad.Load(),
 	}
 }

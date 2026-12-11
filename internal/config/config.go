@@ -6,6 +6,14 @@ import (
 	"strings"
 )
 
+// atoi0 0'a izin verir ("kapalı").
+func atoi0(v string, d int) int {
+	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		return n
+	}
+	return d
+}
+
 func atoi(v string, d int) int {
 	if n, err := strconv.Atoi(v); err == nil && n > 0 {
 		return n
@@ -26,6 +34,10 @@ type Config struct {
 	EncKbps int    // worker encoder bitrate'i (AR_ENC_KBPS)
 	EncGOP  int    // worker encoder IDR aralığı, kare (AR_ENC_GOP)
 	FPS     int    // beklenen kare hızı (AR_FPS)
+
+	// Saat ofseti sondası (GetSyncData). ClockSyncS == 0 ise kapalı.
+	ClockSyncS   int      // sonda aralığı, sn (AR_CLOCKSYNC_S, varsayılan 2; 0 = kapalı)
+	ProbeHeaders []string // "ad=değer" (AR_PROBE_HEADERS): drone gRPC kimlik başlıkları gerekiyorsa (x-fm-session, mvc-caller...)
 }
 
 func env(k, d string) string {
@@ -48,6 +60,9 @@ func Load() Config {
 		EncKbps: atoi(env("AR_ENC_KBPS", "1500"), 1500),
 		EncGOP:  atoi(env("AR_ENC_GOP", "25"), 25),
 		FPS:     atoi(env("AR_FPS", "25"), 25),
+
+		ClockSyncS:   atoi0(env("AR_CLOCKSYNC_S", "2"), 2),
+		ProbeHeaders: split(env("AR_PROBE_HEADERS", "")),
 	}
 }
 

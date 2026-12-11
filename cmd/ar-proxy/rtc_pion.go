@@ -63,7 +63,11 @@ func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Se
 			videoAUs.Add(1)
 			if st, ok := sei.Parse(au); ok {
 				seiAUs.Add(1)
-				relayStats.SEI(time.Now(), st.TsMonoNs)
+				now := time.Now()
+				relayStats.SEI(now, st.TsMonoNs)
+				if ms, ok := captureAgeMs(st.TsMonoNs, now); ok {
+					relayStats.CaptureIn(ms)
+				}
 			}
 			rec.Video(au) // asla bloklanmaz; kuyruk taşarsa rec_video_dropped artar
 		}
@@ -72,7 +76,12 @@ func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Se
 			r.DialWorker, r.ProcStats = dial, procStats
 			r.OnProcessed = func(o arworker.AUOut, au []byte, in sei.Stamp) {
 				rec.VideoAR(au)
-				rec.Event("pose", map[string]any{"seq": in.Seq, "ts_mono_ns": in.TsMonoNs, "rtp_ts": o.RTPTS, "key": o.Key(), "pose": o.Pose})
+				ev := map[string]any{"seq": in.Seq, "ts_mono_ns": in.TsMonoNs, "rtp_ts": o.RTPTS, "key": o.Key(), "pose": o.Pose}
+				if ms, ok := captureAgeMs(in.TsMonoNs, time.Now()); ok {
+					relayStats.CaptureOut(ms)
+					ev["cap_to_out_ms"] = ms
+				}
+				rec.Event("pose", ev)
 			}
 		}
 		return r

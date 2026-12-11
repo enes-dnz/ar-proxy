@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/clocksync"
 	"sky/tools/ar-proxy/internal/config"
 	"sky/tools/ar-proxy/internal/grpcproxy"
 	"sky/tools/ar-proxy/internal/recorder"
@@ -38,6 +39,32 @@ func main() {
 		sc = scene.New()
 	}
 	rec.Event("scene", map[string]any{"tags": sc.Tags, "car": sc.Car, "anchors": sc.AnchorsField()})
+
+	if cfg.ClockSyncS > 0 {
+		hdr := http.Header{}
+		for _, kv := range cfg.ProbeHeaders {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				hdr.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+			}
+		}
+		pr := &clocksync.Prober{Drone: cfg.Drone, Header: hdr, Est: clk, Interval: time.Duration(cfg.ClockSyncS) * time.Second, Log: log.Printf}
+		go pr.Run(ctx)
+		go func() { // kayıt: çevrimdışı hizalama için ofset izi
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if sn := clk.Snapshot(); sn["synced"] == true {
+						rec.Event("clock", sn)
+					}
+				}
+			}
+		}()
+		log.Printf("saat ofseti sondası AÇIK (GetSyncData, %d sn)", cfg.ClockSyncS)
+	}
 
 	grpc := grpcproxy.New(cfg.Drone, rec)
 	grpc.RecordResponses = cfg.Tap
@@ -68,7 +95,7 @@ func main() {
 				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
 				"video_aus": videoAUs.Load(), "video_aus_with_sei": seiAUs.Load(),
 				"rec_video_dropped": rec.VideoDropped(), "rec_event_dropped": rec.EventDropped(),
-				"relay": relayStats.Snapshot(), "worker": procSnapshot(),
+				"relay": relayStats.Snapshot(), "worker": procSnapshot(), "clock": clk.Snapshot(),
 				"rec_video_ar_dropped": rec.VideoARDropped(),
 			})
 		})
