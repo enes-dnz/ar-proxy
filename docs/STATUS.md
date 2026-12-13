@@ -1,4 +1,4 @@
-# Durum: PNG planına göre (2026-12-10)
+# Durum: PNG planına göre (2026-12-11)
 
 Kapsam kararları: **pembe kısım (ToF `SetVirtualObstacles`) şimdilik YOK**. Tag'ler duvarda, belli aralık ve
 yükseklikte; uçuş hep aynı yerde; tag'ler kareden çıkmaz (poz kopması senaryosu tasarımda yok sayılır).
@@ -13,9 +13,9 @@ Araç görseli Unreal Engine ile üretilir.
 | Renderer (Unreal) | Unreal **YOK**; sahte kutu renderer var (aynı `draw` arayüzü) |
 | NVENC/encode + SEI kopyası | **var (libx264, CPU)**: worker encode eder, Go SEI'yi geri yazar, RTP paketler, PLI→FORCE_KEY. NVENC kodu var (seçilebilir, otomatik geri düşüş), GPU'da denenmedi |
 | Scene manager | var: tag (yönlü, `facing_yaw_deg`), kamera intrinsics, ışık, araç modeli yolu, anchor |
-| Clock (CM4 ofseti) | **YOK** |
+| Clock (CM4 ofseti) | **var:** `internal/clocksync` (`GetSyncData` sondası, ±RTT/2, drift izli); `/status` `clock`, kayıtta `clock` olayı |
 | Recorder (truth) | düzeltildi: 250 ms'de bir diske yazılır, `t_wall_ns`, sıkıştırılmış/büyük komutlar da kayıtlı. Video yazımı artık video yolundan ayrı (kuyruk + arka plan yazıcı, asla bloklanmaz; taşarsa `rec_video_dropped` artar). Worker açıkken `video_ar.h264` (kompozit) ve kare başına `pose` olayı da yazılır |
-| Gecikme ölçümü (P1 kapısı ≤ 80 ms) | **kısmen:** proxy içi pay ölçülüyor (`/status` → `relay`, `scripts/status.sh`); uçtan uca (RALPH ekranı) proxy'li/proxysiz karşılaştırma elle yapılır, aşağıya bak |
+| Gecikme ölçümü (kapı: eklenen ≤ 80 ms) | **araç hazır, gerçek drone ile ölçülmedi:** `ar-probe pair|run|compare` (`docs/LATENCY_GATE.md`); proxy içi pay `/status` → `relay`, mutlak `capture_to_proxy_in/out_ms` |
 | Pembe: ToF sanal engel | kapsam dışı (sonra) |
 
 ## RALPH tarafından doğrulananlar (WebRtcClient / CameraServiceSignalingChannel / SeiTapVideoDecoderFactory / CameraService)
@@ -40,9 +40,9 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 - `pkt_residence_us`: paketin proxy içinde kalışı (ReadRTP -> WriteRTP). Proxy'nin kendi payı; loopback'te onlarca µs, gerçekte p99 ≪ 1 ms beklenir.
 - `on_au_us`: OnAU (kayıt/SEI) süresi. Büyükse video yolu tıkanıyor demektir; recorder ayrıldığı için küçük olmalı.
 - `au_interval_ms`: AU varış aralığı (25 fps ≈ 40 ms; p99/max jitter).
-- `owd_rel_ms`: SEI `ts_mono_ns`'ten göreli tek yön gecikme (pencere minimumuna göre). Mutlak değil: Clock yok.
+- `owd_rel_ms`: SEI `ts_mono_ns`'ten göreli tek yön gecikme (pencere minimumuna göre). Mutlak değerler: `capture_to_proxy_in_ms` / `capture_to_proxy_out_ms` (clocksync ofsetiyle).
 - `lost_pkts`: drone -> proxy ayağındaki RTP kaybı.
-- ≤ 80 ms kapısı uçtan uca ister: aynı sahnede (ms sayaçlı ekran) önce drone'a doğrudan, sonra proxy üzerinden bağlanıp RALPH ekranının fotoğrafını karşılaştır.
+- ≤ 80 ms kapısı: `ar-probe pair` (aynı makinede doğrudan + proxy'li iki izleyici, SEI ile eşli) ya da `run` + `compare`; ayrıntı `docs/LATENCY_GATE.md`.
 
 ## Son değişiklikler
 - Drone `status` mesajı tekrar gelince drone ayağı artık yeniden kurulmuyor (`ensureDrone`; testli). Ölü PeerConnection (failed/closed) bir sonraki status'ta yeniden kurulur.
@@ -50,13 +50,19 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 - `grpcproxy.frameTap` 16 MiB'den büyük çerçevede izlemeyi bırakıyor (veri aynen geçer).
 - Kayıt: drone yanıtları (`AR_TAP`), drone video akışı (`video.h264`), codec/fmtp ve SDP tanı olayları, `/status` içinde `video_aus` sayaçları.
 
-## Sıradaki işler
-1. ~~Gecikme ölçümü~~ (proxy payı tamam; uçtan uca karşılaştırma gerçek drone ile yapılacak).
-2. ~~Kamera kalibrasyonu + duvar tag yerleşimi (`scene.json` şeması), poz tahmini~~ → `tools/p0` (sentetik veriyle doğrulandı; gerçek kalibrasyon ve saha kaydı bekliyor).
-3. Poz → Unreal render süreci (arabayı şeffaf RGBA + gölge olarak, kare başına poz ile), birleştirme.
-4. Encode + SEI kopyası + RTP paketleme; PLI'yi encoder'a bağlama.
-5. Clock ofseti, recorder'a poz ve kompozit video.
-6. ~~`StreamMedia` yeniden yazımı~~ gerekmez (RALPH videoyu yalnızca WebRTC'den alıyor).
+## Kalan işler (proxy kapsamı)
+**Kod**
+1. Gerçek renderer: Unreal ya da seçilecek alternatif. Worker'daki `tools/arworker/renderer.py` arayüzüne (`draw(img, rvec, tvec, K, dist, scene)`) bağlanır;
+   şu an sahte kutu renderer var. Seçim, kayıtlı karelerde araç render'ının görsel kontrolünden sonra.
+
+**Saha / donanım (kod değil)**
+2. Kamera kalibrasyonu (`tools/p0/calibrate.py`), duvar tag'leri + `scene.json`, tag'li uçuş kaydı.
+3. Gerçek poz testi: `pose_eval.py --video`; `AR_TAG_REFINE=subpix` ile `apriltag` karşılaştırması.
+4. Gecikme kapısı gerçek drone ile (P1 ve P2): `ar-probe pair` (`docs/LATENCY_GATE.md`).
+5. NVENC/NVDEC'i GPU'lu makinede doğrula: `tools/arworker/bench_codec.py`, `AR_ENCODER=h264_nvenc`.
+6. RALPH'ta pass→active geçişinde SPS/PPS değişiminin MediaCodec'te sorun çıkarmadığını doğrula.
+
+**Opsiyonel:** pembe kısım (ToF `SetVirtualObstacles`).
 
 ## P0 araçları ve sentetik bulgular (tools/p0)
 Saha hazır olmadan, bilinen poza sahip sentetik kareler (`synth.py`) üzerinde `pose_eval.py` ile ölçüldü
@@ -66,7 +72,7 @@ Saha hazır olmadan, bilinen poza sahip sentetik kareler (`synth.py`) üzerinde 
 - Varsayılan yerleşimle (6 tag, duvar y=-3, z=-2/-3 m): tespit %100, araç noktası izdüşüm hatası medyan ~1.9 px, p95 ~13.6 px,
   araç hatası jitter'ı ~5 px RMS (ham PnP, filtresiz). Yani P2'de poz filtresi (ve tag sayısı düşünce güven kapısı) şart.
 - Koplanar tag'ler az sayıda ve uzakta ikili poz belirsizliğine düşer; `pose_eval.py` önceki pozla süreklilik seçer.
-Gerçek kapı (YOLO'nun render'lı araçta tespiti) hâlâ açık: render + YOLO P0 adımı.
+Gerçek kalibrasyon ve gerçek tag'li kayıtla `pose_eval.py --video` ile tekrar ölçülecek.
 
 ## P2 iskeleti (2026-12-11): ayrıntı `docs/WORKER.md`
 - `internal/arworker` (soket protokolü, istemci, sahte worker), `internal/rtcrelay/process.go` (pass/active geçişi, SEI geri yazma,
@@ -81,4 +87,4 @@ Gerçek kapı (YOLO'nun render'lı araçta tespiti) hâlâ açık: render + YOLO
 - Gecikme kapısı: `ar-probe pair|run|compare` (`docs/LATENCY_GATE.md`). Loopback sahte drone ile eşli ölçüm: P1 P95 ~10 ms, gerçek Python worker
   ile P95 ~15 ms (1 vCPU, yalnızca düzeneğin çalıştığının kanıtı; gerçek ölçüm drone ile).
 - Codec: `AR_ENCODER`/`AR_DECODER` (NVENC/NVDEC seçilebilir, açılamazsa CPU'ya düşer). CPU libx264 ultrafast, 1 vCPU: 640x360 1.7 ms, 1280x720 6.9 ms, 1920x1080 13.7 ms.
-- Hâlâ yok: Unreal renderer, gerçek kalibrasyon, gerçek tag'li video, P0 kapısı (YOLO), gerçek drone ile ≤ 80 ms ölçümü, NVENC'in GPU'da doğrulanması, P4.
+- Kalanlar yukarıdaki "Kalan işler" bölümünde.

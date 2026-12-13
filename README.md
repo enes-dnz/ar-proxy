@@ -13,7 +13,7 @@ go get github.com/pion/webrtc/v4 github.com/pion/rtcp && go build -tags pion -o 
 cp scene.example.json scene.json                  # surveyed tag'leri ve aracı sahana göre düzenle
 AR_DRONE=10.0.2.100:80 AR_LISTEN=:80 ./ar-proxy   # :80 için setcap cap_net_bind_service veya iptables REDIRECT
 ```
-Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
+Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP, AR_WORKER (boşsa P2 kapalı), AR_ENC_KBPS, AR_ENC_GOP, AR_FPS, AR_CLOCKSYNC_S, AR_PROBE_HEADERS` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
 
 ## Sahte drone AP'si ile bağlanma (RALPH değişmeden)
 
@@ -51,11 +51,13 @@ curl -s 127.0.0.1:9090/status   # video_aus / video_aus_with_sei
 | `internal/recorder` | `events.jsonl` + `video.h264` truth kaydı | testli |
 | `internal/scene` | surveyed tag + araç + anchor (saha çerçevesi) | testli |
 | `internal/rtcrelay` | pion RTP röle + PLI + NACK/TWCC (`-tags pion`) | uçtan uca loopback testli (SEI özdeş); gerçek drone ile denenmedi |
-| `internal/pipeline` | P2 sözleşmeleri (NVDEC / AprilTag PnP / GPU render / NVENC) | yalnızca arayüz |
+| `internal/arworker` | worker soket protokolü, istemci, sahte worker | testli (gerçek Python worker ile de) |
+| `internal/clocksync` | drone CLOCK_MONOTONIC ofseti (`GetSyncData` sondası) | testli |
+| `internal/gate`, `internal/viewer`, `cmd/ar-probe` | gecikme kapısı ölçümü (RALPH benzeri izleyici) | testli |
 
 ## Sırada (plandaki fazlar)
-- **P0 (offline):** kamera kalibrasyonu, boş sahada tag'li yörünge, 5+ araç modelini kayıtlı karelere render et, YOLO'yu çalıştır; **gerçek zamanlı renderer'ı bu kapı belirler**.
-- **P1:** `-tags pion` ile röle, gecikme ölçümü (hedef ≤ 80 ms), SEI özdeşliği.
-- **P2:** `pipeline.Stage` içine decode → pose → render → encode.
+- **P0 (offline):** kamera kalibrasyonu, boş sahada tag'li yörünge, araç modelini kayıtlı karelere render et, poz jitter'ı; **gerçek zamanlı renderer'ı bu adım belirler**.
+- **P1:** `-tags pion` ile röle, SEI özdeşliği, eklenen gecikme ≤ 80 ms (`ar-probe`, `docs/LATENCY_GATE.md`).
+- **P2:** AR worker (`AR_WORKER`, `tools/arworker`, `docs/WORKER.md`): decode → poz → render → encode; sahte kutu renderer var, gerçek renderer yok.
 
 Güncel durum ve sıradaki işler: `docs/STATUS.md`.

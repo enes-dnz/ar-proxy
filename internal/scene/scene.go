@@ -68,7 +68,7 @@ type Light struct {
 	Intensity  float64
 }
 
-// AnchorPoint istemcinin YOLO ile arayacağı araç noktası (araç yerel çerçevesi: x ileri, y sağ, z aşağı).
+// AnchorPoint istemcinin arayacağı araç noktası (araç yerel çerçevesi: x ileri, y sağ, z aşağı).
 type AnchorPoint struct {
 	Name  string
 	Local Vec3
