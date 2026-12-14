@@ -10,7 +10,7 @@ Araç görseli Unreal Engine ile üretilir.
 | `/ws/ext` köprüsü | **yeniden yazıldı:** RALPH başına 1:1 drone oturumu, başlıklar taşınır, camera-service dışı/tüketilmeyen mesaj bayt bayt geçer, ilk mesajlar kaybolmaz |
 | Ingest (pion WebRTC) + SEI okuma | var; **uçtan uca loopback testi geçiyor** (sahte drone → proxy → sahte RALPH, SEI özdeş). NACK/TWCC interceptor'ları eklendi, ICE adayları SDP'den önce gitmiyor |
 | Camera pose (AprilTag PnP) | **var, worker içinde** (`tools/arworker`: PnP + Kalman/α-β filtre, güven kapısı). Sentetikte doğrulandı; gerçek kalibrasyon/kayıt yok |
-| Renderer (Unreal) | Unreal **YOK**; sahte kutu renderer var (aynı `draw` arayüzü) |
+| Renderer (Unreal) | **protokol + worker istemcisi + sahte sunucu + doğrulama aracı hazır ve testli** (`docs/RENDER_PROTOCOL.md`, `AR_RENDERER=tcp:...`); Unreal eklentisi (`unreal/`) iskelet, **derlenmedi/denenmedi** |
 | NVENC/encode + SEI kopyası | **var (libx264, CPU)**: worker encode eder, Go SEI'yi geri yazar, RTP paketler, PLI→FORCE_KEY. NVENC kodu var (seçilebilir, otomatik geri düşüş), GPU'da denenmedi |
 | Scene manager | var: tag (yönlü, `facing_yaw_deg`), kamera intrinsics, ışık, araç modeli yolu, anchor |
 | Clock (CM4 ofseti) | **var:** `internal/clocksync` (`GetSyncData` sondası, ±RTT/2, drift izli); `/status` `clock`, kayıtta `clock` olayı |
@@ -52,8 +52,8 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 
 ## Kalan işler (proxy kapsamı)
 **Kod**
-1. Gerçek renderer: Unreal ya da seçilecek alternatif. Worker'daki `tools/arworker/renderer.py` arayüzüne (`draw(img, rvec, tvec, K, dist, scene)`) bağlanır;
-   şu an sahte kutu renderer var. Seçim, kayıtlı karelerde araç render'ının görsel kontrolünden sonra.
+1. Unreal tarafı: motoru derle, `unreal/ARRenderServer` eklentisini derle ve `unreal/README.md` adımlarını izle (kalibrasyon küpü + `render_probe.py` ile
+   koordinat doğrulaması, sonra gerçek araç modeli). Worker tarafı hazır (`AR_RENDERER=tcp:HOST:PORT`). Eksikler: zemin gölgesi, async geri okuma.
 
 **Saha / donanım (kod değil)**
 2. Kamera kalibrasyonu (`tools/p0/calibrate.py`), duvar tag'leri + `scene.json`, tag'li uçuş kaydı.

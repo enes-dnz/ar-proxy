@@ -10,7 +10,8 @@ python3 selftest.py                                    # Go'suz uçtan uca ölç
 
 - `worker.py` sunucu (her bağlantı = bir RALPH oturumu: kendi decoder/encoder/poz filtresi).
 - `posefilter.py` konum Kalman (sabit hız) + dönüş α-β filtresi, güven kapısı, kısa süreli poz tutma.
-- `renderer.py` arayüz + sahte kutu renderer. Unreal renderer aynı `draw(img, rvec, tvec, K, dist, scene)` arayüzünü uygular.
+- `renderer.py` arayüz + sahte kutu renderer (`AR_RENDERER=box`). `remote_renderer.py` uzak renderer istemcisi (`AR_RENDERER=tcp:host:port`, AR-RS/1: `docs/RENDER_PROTOCOL.md`).
+- `mock_render_server.py` Unreal'sız sahte sunucu ve koordinat referansı; `render_probe.py` bir render sunucusunu (Unreal) bu referansa karşı doğrular; `python3 -m unittest test_remote_renderer`.
 - Codec: `AR_ENCODER=auto|libx264|h264_nvenc`, `AR_DECODER=auto|h264|h264_cuvid` (açılamazsa CPU'ya düşer). `python3 bench_codec.py` makinendeki backend'leri ölçer; `python3 -m unittest test_backends`.
 - Köşe inceltme: `AR_TAG_REFINE=subpix` (varsayılan, ~3 ms) | `apriltag` (daha hassas, 1 CPU'da 50-90 ms) | `none`.
 

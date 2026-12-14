@@ -29,6 +29,7 @@ import pose_eval  # noqa: E402  (tools/p0)
 import scenefile as sf  # noqa: E402
 from posefilter import PoseFilter  # noqa: E402
 from renderer import BoxRenderer  # noqa: E402
+from remote_renderer import RemoteRenderer  # noqa: E402
 
 # Köşe inceltme: "subpix" gerçek zamanlıdır (~3 ms/kare, 640x360); "apriltag" daha hassas ama ~15-30x yavaş
 # (1 CPU'da ~50-90 ms/kare: gecikme bütçesini yer). tools/arworker/selftest.py ile karşılaştır.
@@ -37,6 +38,10 @@ TAG_REFINE = os.environ.get("AR_TAG_REFINE", "subpix")
 # auto: encoder için NVENC açılabiliyorsa NVENC, değilse libx264; decoder için CPU h264 (640x360'ta ~0.6 ms; NVDEC'in
 # PCIe kopyası bu çözünürlükte kazandırmaz, 1080p+ için AR_DECODER=h264_cuvid dene: bench_codec.py ile ölç).
 # Seçilen backend açılamazsa (sürücü yok, NVENC oturum sınırı...) libx264/h264'e düşer ve loglanır.
+# Renderer: AR_RENDERER=box (varsayılan, sahte kutu) | tcp:host:port | /unix/soket (Unreal render sunucusu, AR-RS/1;
+# docs/RENDER_PROTOCOL.md). AR_RENDER_TIMEOUT_MS (40): render sunucusu bu sürede yanıtlamazsa son katman birkaç kare tutulur.
+# AR_RENDERER_FALLBACK=box: render sunucusu yokken/yetişemezken kutu çiz (varsayılan: araçsız düz video).
+RENDERER_SPEC = os.environ.get("AR_RENDERER", "box")
 ENCODER_PREF = os.environ.get("AR_ENCODER", "auto")
 DECODER_PREF = os.environ.get("AR_DECODER", "auto")
 PROTO = 1
@@ -137,6 +142,14 @@ def choose_decoder(pref=None, log=print):
     return "h264"
 
 
+def make_renderer(spec=None, log=print):
+    spec = spec or RENDERER_SPEC
+    if spec == "box":
+        return BoxRenderer()
+    fb = BoxRenderer() if os.environ.get("AR_RENDERER_FALLBACK") == "box" else None
+    return RemoteRenderer(spec, timeout_s=float(os.environ.get("AR_RENDER_TIMEOUT_MS", "40")) / 1000, fallback=fb, log=log)
+
+
 def read_exact(sock, n):
     buf = bytearray()
     while len(buf) < n:
@@ -165,7 +178,7 @@ def au_out(id_, rtp_ts, flags, pose, au=b""):
 
 
 class Session:
-    def __init__(self, sock, renderer_factory=BoxRenderer, log=print):
+    def __init__(self, sock, renderer_factory=make_renderer, log=print):
         self.sock, self.log = sock, log
         self.renderer = renderer_factory()
         self.dec = None
@@ -349,7 +362,7 @@ class TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
 
-def make_server(listen, renderer_factory=BoxRenderer):
+def make_server(listen, renderer_factory=make_renderer):
     if listen.startswith("tcp:"):
         host, port = listen[4:].rsplit(":", 1)
         srv = TCPServer((host, int(port)), Handler)
@@ -364,16 +377,18 @@ def make_server(listen, renderer_factory=BoxRenderer):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--listen", default="/tmp/ar-worker.sock", help="unix soket yolu ya da tcp:host:port")
+    ap.add_argument("--renderer", help="box | tcp:host:port | /unix/soket (varsayılan: AR_RENDERER ya da box)")
     ap.add_argument("--encoder", choices=["auto", "libx264", "h264_nvenc"], help="encoder (varsayılan: AR_ENCODER ya da auto)")
     ap.add_argument("--decoder", choices=["auto", "h264", "h264_cuvid"], help="decoder (varsayılan: AR_DECODER ya da auto)")
     ap.add_argument("--tag-refine", choices=["subpix", "apriltag", "none"], help="köşe inceltme (varsayılan: AR_TAG_REFINE ya da subpix)")
     a = ap.parse_args()
-    global TAG_REFINE, ENCODER_PREF, DECODER_PREF
+    global TAG_REFINE, ENCODER_PREF, DECODER_PREF, RENDERER_SPEC
+    RENDERER_SPEC = a.renderer or RENDERER_SPEC
     if a.tag_refine:
         TAG_REFINE = a.tag_refine
     ENCODER_PREF, DECODER_PREF = a.encoder or ENCODER_PREF, a.decoder or DECODER_PREF
     srv = make_server(a.listen)
-    print(f"[worker] dinleniyor {a.listen} (renderer=box, encoder={choose_encoder()}, decoder={choose_decoder()})", flush=True)
+    print(f"[worker] dinleniyor {a.listen} (renderer={RENDERER_SPEC}, encoder={choose_encoder()}, decoder={choose_decoder()})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -58,6 +58,6 @@ curl -s 127.0.0.1:9090/status   # video_aus / video_aus_with_sei
 ## Sırada (plandaki fazlar)
 - **P0 (offline):** kamera kalibrasyonu, boş sahada tag'li yörünge, araç modelini kayıtlı karelere render et, poz jitter'ı; **gerçek zamanlı renderer'ı bu adım belirler**.
 - **P1:** `-tags pion` ile röle, SEI özdeşliği, eklenen gecikme ≤ 80 ms (`ar-probe`, `docs/LATENCY_GATE.md`).
-- **P2:** AR worker (`AR_WORKER`, `tools/arworker`, `docs/WORKER.md`): decode → poz → render → encode; sahte kutu renderer var, gerçek renderer yok.
+- **P2:** AR worker (`AR_WORKER`, `tools/arworker`, `docs/WORKER.md`): decode → poz → render → encode. Renderer: sahte kutu ya da uzak (`AR_RENDERER=tcp:...`, `docs/RENDER_PROTOCOL.md`, Unreal eklentisi `unreal/`).
 
 Güncel durum ve sıradaki işler: `docs/STATUS.md`.

@@ -70,6 +70,7 @@ def main():
     ap.add_argument("--scene", default=os.path.join(HERE, "..", "..", "scene.example.json"))
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--json", action="store_true", help="yalnızca özet JSON")
+    ap.add_argument("--renderer", default="box", help="box | mock (süreç içi sahte render sunucusu, AR-RS/1 uzak renderer yolu) | tcp:host:port")
     a = ap.parse_args()
 
     tmp = tempfile.mkdtemp(prefix="arworker_")
@@ -84,6 +85,13 @@ def main():
 
     aus = encode_aus(imgs)
     sock_path = os.path.join(tmp, "w.sock")
+    if a.renderer == "mock":
+        import mock_render_server as MR
+        rsrv = MR.make_server(os.path.join(tmp, "r.sock"))
+        threading.Thread(target=rsrv.serve_forever, daemon=True).start()
+        W.RENDERER_SPEC = os.path.join(tmp, "r.sock")
+    else:
+        W.RENDERER_SPEC = a.renderer
     srv = W.make_server(sock_path)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     c = socket.socket(socket.AF_UNIX)
@@ -149,6 +157,16 @@ def main():
                 "car_err_px_p95": round(float(np.percentile(err, 95)), 2),
                 "car_err_jitter_px_rms": round(jitter(errs), 2) if len(errs) > 2 else None}
 
+    if a.renderer != "box":  # uzak renderer: çıkış karesindeki araç siluetini gerçek poz siluetiyle karşılaştır
+        ious = []
+        for i, (di, do) in enumerate(zip(decode_all(aus), dec)):
+            m = np.abs(do.astype(np.int16) - di.astype(np.int16)).max(axis=2) > 60
+            hull = np.zeros(m.shape, np.uint8)
+            cv2.fillConvexPoly(hull, cv2.convexHull(cv2.projectPoints(box, np.array(truth[i]["rvec"]).reshape(3, 1),
+                                                    np.array(truth[i]["tvec"]).reshape(3, 1), K, dist)[0].reshape(-1, 2).astype(np.float32)).astype(np.int32), 1)
+            u = np.logical_or(m, hull > 0).sum()
+            ious.append(np.logical_and(m, hull > 0).sum() / u if u else 1.0)
+        rep["render_silhouette_iou_median"] = round(float(np.median(ious)), 3)
     rep["raw_pnp"], rep["filtered"] = stats(raw_proj), stats(flt_proj)
     tm = [o["pose"].get("total_ms", 0) for o in outs]
     rep["worker_total_ms"] = {"median": round(float(np.median(tm)), 1), "p95": round(float(np.percentile(tm, 95)), 1)}
@@ -163,7 +181,8 @@ def main():
     ok = (rep["frames_out"] == rep["frames_in"] and rep["first_out_is_key"] and rep["ids_in_order"]
           and rep["decodable_frames"] == rep["frames_out"] and rep["mean_abs_pixel_diff_vs_input"] > 0.2
           and f["rate"] >= 0.95 and f["car_err_jitter_px_rms"] < 0.8 * r["car_err_jitter_px_rms"]
-          and f["car_err_px_median"] < r["car_err_px_median"] * 1.5 + 1.0)
+          and f["car_err_px_median"] < r["car_err_px_median"] * 1.5 + 1.0
+          and rep.get("render_silhouette_iou_median", 1.0) > 0.7)
     print("SELFTEST:", "GEÇTİ" if ok else "KALDI", file=sys.stderr)
     return 0 if ok else 1
 
