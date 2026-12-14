@@ -232,6 +232,22 @@ if __name__ == "__main__":
 
 
 class Probe(unittest.TestCase):
+    def test_old_schema_scene_falls_back_to_example(self):
+        import json
+        import subprocess
+        import tempfile
+        addr = free_addr()
+        srv = serve(addr)
+        self.addCleanup(stop, srv)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"tags": [{"id": 0, "pos": [0, 0, 0]}]}, f)  # camera/car yok: eski şema
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "render_probe.py"), "--addr", addr, "--scene", f.name],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("scene.example.json kullanılıyor", r.stderr)
+        self.assertIn("PROBE: GEÇTİ", r.stdout)
+
     def test_scene_without_tag_yaw_is_accepted(self):
         import json
         import tempfile

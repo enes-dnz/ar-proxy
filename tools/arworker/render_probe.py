@@ -129,8 +129,16 @@ def main():
     ap.add_argument("--out", default="probe_out")
     ap.add_argument("--min-iou", type=float, default=0.9)
     a = ap.parse_args()
-    scene_path = a.scene if os.path.exists(a.scene) else os.path.join(HERE, "..", "..", "scene.example.json")
-    scene = load_scene_lenient(scene_path)
+    example = os.path.join(HERE, "..", "..", "scene.example.json")
+    scene_path = a.scene if os.path.exists(a.scene) else example
+    try:
+        scene = load_scene_lenient(scene_path)
+    except SystemExit as e:  # eski şemalı scene.json (camera/car yok): örnek sahneyle devam et, açıkça uyar
+        if os.path.abspath(scene_path) == os.path.abspath(example):
+            raise
+        print(f"uyarı: {e}. Probe için {os.path.basename(example)} kullanılıyor (render sunucusunu sınamak için yeterli).", file=sys.stderr)
+        scene_path = example
+        scene = load_scene_lenient(scene_path)
     ok, rows, ready = run_probe(a.addr, scene, a.out, a.min_iou)
     print(f"sunucu: {ready}  sahne: {os.path.basename(scene_path)}")
     print(f"{'poz':>10} {'IoU':>6} {'sunucu px':>10} {'ref px':>8} {'Δmerkez (dx,dy)':>18}")
