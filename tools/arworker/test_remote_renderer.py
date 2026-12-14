@@ -232,6 +232,21 @@ if __name__ == "__main__":
 
 
 class Probe(unittest.TestCase):
+    def test_scene_without_tag_yaw_is_accepted(self):
+        import json
+        import tempfile
+        import render_probe as RP
+        old = {k: v for k, v in SCENE.items()}
+        old["tags"] = [{"id": 0, "pos": [0, 0, 0], "size_m": 0.3}]  # eski şema: facing_yaw_deg yok
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(old, f)
+        self.addCleanup(os.unlink, f.name)
+        s = RP.load_scene_lenient(f.name)
+        self.assertEqual(s["car"]["length_m"], SCENE["car"]["length_m"])
+        with self.assertRaises(SystemExit):
+            json.dump({"camera": {}}, open(f.name, "w"))
+            RP.load_scene_lenient(f.name)
+
     """render_probe: doğru sunucuyu geçirir, yanlış (aynalı / kaydırılmış / yanlış boyutlu) sunucuyu kaldırır."""
 
     def run_probe_with(self, patch=None):

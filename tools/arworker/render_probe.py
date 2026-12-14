@@ -22,6 +22,25 @@ import render_proto as P  # noqa: E402
 import scenefile as sf  # noqa: E402
 
 
+def load_scene_lenient(path):
+    """Probe yalnızca kamera ve araç bölümlerini kullanır; tag'ler (facing_yaw_deg vb.) burada doğrulanmaz."""
+    with open(path, encoding="utf-8") as f:
+        s = json.load(f)
+    for k in ("camera", "car"):
+        if k not in s:
+            raise SystemExit(f"{path}: '{k}' bölümü yok")
+    for k in ("width", "height", "fx", "fy", "cx", "cy"):
+        if k not in s["camera"]:
+            raise SystemExit(f"{path}: camera.{k} yok")
+    for k in ("pos", "length_m", "width_m", "height_m"):
+        if k not in s["car"]:
+            raise SystemExit(f"{path}: car.{k} yok")
+    if not any(t.get("facing_yaw_deg") is not None for t in s.get("tags", [])) and s.get("tags"):
+        print(f"uyarı: {path} tag'lerinde facing_yaw_deg yok; probe için sorun değil ama worker bu sahneyi yükleyemez "
+              "(scene.example.json'a bak)", file=sys.stderr)
+    return s
+
+
 def probe_poses(scene):
     c = np.array(scene["car"]["pos"], float)
     out = []
@@ -111,7 +130,7 @@ def main():
     ap.add_argument("--min-iou", type=float, default=0.9)
     a = ap.parse_args()
     scene_path = a.scene if os.path.exists(a.scene) else os.path.join(HERE, "..", "..", "scene.example.json")
-    scene = sf.load(scene_path)
+    scene = load_scene_lenient(scene_path)
     ok, rows, ready = run_probe(a.addr, scene, a.out, a.min_iou)
     print(f"sunucu: {ready}  sahne: {os.path.basename(scene_path)}")
     print(f"{'poz':>10} {'IoU':>6} {'sunucu px':>10} {'ref px':>8} {'Δmerkez (dx,dy)':>18}")
