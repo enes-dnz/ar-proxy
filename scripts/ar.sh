@@ -261,14 +261,24 @@ detect_map() {
 
 start_unreal() {
 	step "5/9 Unreal başlat ve doğrula"
-	local map
-	map=$(detect_map) || die "projede kayıtlı harita (.umap) yok: Unreal'da haritayı (AR Render Server aktörüyle) kaydet ya da UE_MAP ver"
+	local map editor=$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor cmd waitmsg
+	map=$(detect_map) || map=""
 	if wait_port 127.0.0.1 "$RENDER_PORT" 1; then
 		ok "render sunucusu zaten dinliyor (127.0.0.1:$RENDER_PORT)"
 	else
-		say "harita: $map"
-		start_win unreal "$UE_ENV \"$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor\" \"$UE_PROJECT\" \"$map\" -game -windowed -ResX=960 -ResY=540 -nosplash -log"
-		say "AR-RS/1 sunucusu bekleniyor (ilk açılışta shader derlemesi uzun sürebilir; en çok 15 dk)"
+		if [[ -n $map ]]; then
+			say "harita: $map"
+			cmd="$UE_ENV \"$editor\" \"$UE_PROJECT\" \"$map\" -game -windowed -ResX=960 -ResY=540 -nosplash -log"
+			waitmsg="AR-RS/1 sunucusu bekleniyor (ilk açılışta shader derlemesi uzun sürebilir; en çok 15 dk)"
+		else
+			warn "projede kayıtlı harita (.umap) yok (aranan: $(proj_dir)/Content/**/*.umap). Editör normal modda açılıyor."
+			warn "SEN: level'a 'AR Render Server' aktörünü koy (Port $RENDER_PORT, Use Calibration Box ✔), Ctrl+S ile kaydet ve Play'e bas (Alt+P)."
+			warn "Betik portu bekliyor; Play'e basınca devam eder. Sonraki çalıştırmalarda kayıtlı harita -game modunda kendiliğinden açılır."
+			cmd="$UE_ENV \"$editor\" \"$UE_PROJECT\" -log"
+			waitmsg="Play'e basmanı bekliyorum (en çok 15 dk)"
+		fi
+		start_win unreal "$cmd"
+		say "$waitmsg"
 		local i
 		for ((i = 0; i < 900; i++)); do
 			wait_port 127.0.0.1 "$RENDER_PORT" 1 && break

@@ -60,6 +60,12 @@ check "tmux oturumu kapandı" bash -c "! tmux has-session -t '$AR_TMUX_SESSION' 
 check "worker soketi silindi" bash -c "[[ ! -S '$WORKER_SOCK' ]]"
 check "render portu kapandı" bash -c "! timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$RP' 2>/dev/null"
 
+echo "== haritasız proje (ilk kurulum): editör normal modda açılmalı, betik ölmemeli"
+rm -f "$T/proj/Content/Maps/Test.umap"
+OUT=$("$ROOT/scripts/ar.sh" up --no-probe 2>&1)
+check "kayıtlı harita yok uyarısı" has "kayıtlı harita (.umap) yok"
+check "yine de ayağa kalktı" has "hazır. RALPH"
+
 echo
 echo "sonuç: $PASS geçti, $FAIL kaldı"
 [[ $FAIL -eq 0 ]]
