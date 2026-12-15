@@ -15,7 +15,17 @@ AR_DRONE=10.0.2.100:80 AR_LISTEN=:80 ./ar-proxy   # :80 için setcap cap_net_bin
 ```
 Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP, AR_WORKER (boşsa P2 kapalı), AR_ENC_KBPS, AR_ENC_GOP, AR_FPS, AR_CLOCKSYNC_S, AR_PROBE_HEADERS` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
 
-## Sahte drone AP'si ile bağlanma (RALPH değişmeden)
+## Tek komutla her şey: `scripts/ar.sh`
+```
+scripts/ar.sh            # = up: paketler, Go derleme, venv, Unreal (derle/başlat), AP, worker, proxy
+scripts/ar.sh setup      # yalnızca internet gerektiren kurulumlar (AP açılmadan önce)
+scripts/ar.sh status | logs [unreal|worker|proxy] | probe | gate | down
+scripts/test-ar.sh       # betiğin kendisini sahte Unreal ile sınar (gerçek Unreal/AP gerekmez)
+```
+İlk çalıştırmada `scripts/ar.env` üretilir (Unreal motor/proje yolu, drone adresi, bayraklar). Her şey tmux oturumu `ar` içinde çalışır
+(`tmux attach -t ar`). Sıra bilerek: internet gerektirenler önce, sahte AP en son (AP wifi interneti bırakır; `scripts/ar.sh down` geri alır).
+
+## Sahte drone AP'si ile bağlanma (RALPH değişmeden), elle
 
 RALPH `MVCSKYLITE*` Wi-Fi'ını tarayıp drone'a bağlanır; bu yüzden PC aynı adı yayınlar ve proxy drone adresinde (`10.0.2.100:80`) durur.
 Gerçek drone PC'ye kablolu bağlı olmalı (`AR_DRONE`, varsayılan `192.168.2.10:80`). Gerekenler: `hostapd dnsmasq iw jq`.

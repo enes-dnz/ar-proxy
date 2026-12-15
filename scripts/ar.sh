@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# ar.sh: AR zincirinin hepsini tek komutla hazırlar ve başlatır.
+#
+#   scripts/ar.sh                 # = up
+#   scripts/ar.sh up [--no-ap] [--no-unreal] [--no-probe] [--rebuild-unreal]
+#   scripts/ar.sh setup           # yalnızca kurulum/derleme (internet gerekenler); hiçbir şey başlatmaz
+#   scripts/ar.sh status | down | logs [unreal|worker|proxy] | probe | gate
+#
+# up sırası (internet gerektirenler EN BAŞTA: sahte AP açılınca wifi internet gider):
+#   1) eksik paketler (pacman)   2) Go: ar-proxy + ar-probe   3) Python venv + bağımlılıklar
+#   4) Unreal: motor derli mi, eklenti projeye senkron + derleme, alfa ayarı
+#   5) Unreal'ı başlat, port 7100'ü bekle, render_probe ile doğrula
+#   6) sahte drone AP'si (scripts/ap-up.sh)   7) worker   8) proxy   9) özet
+# Her şey tmux oturumu "ar" içinde pencereler olarak çalışır: `tmux attach -t ar`. Loglar: .run/*.log
+#
+# Ayarlar: scripts/ar.env (ilk çalıştırmada otomatik üretilir, düzenleyebilirsin). Ortam değişkeni dosyadan önceliklidir.
+# DENENMEDİ olanlar (bu betiği yazarken bu makine yoktu): gerçek pacman/nmcli/hostapd/Unreal derlemesi. Mantık stub'larla sınandı.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT" || exit 1
+RUN="$ROOT/.run"
+mkdir -p "$RUN"
+ENV_FILE=${AR_ENV_FILE:-$ROOT/scripts/ar.env}
+SESSION=${AR_TMUX_SESSION:-ar}
+
+if [[ -t 1 ]]; then R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else R='' G='' Y='' B='' N=''; fi
+say() { echo "${B}[ar]${N} $*"; }
+ok() { echo "${G}[ar] ✓${N} $*"; }
+warn() { echo "${Y}[ar] !${N} $*" >&2; }
+die() { echo "${R}[ar] HATA:${N} $*" >&2; exit 1; }
+step() { echo; echo "${B}== $* ==${N}"; }
+
+# ---------------------------------------------------------------------------------------------------- ayarlar
+CONF_VARS=(UE_ENGINE UE_PROJECT UE_MAP UE_ENV AR_DRONE AR_LISTEN AR_STATUS RENDER_PORT WORKER_SOCK WITH_AP WITH_UNREAL RUN_PROBE GO_BUILD_FLAGS GATE_ARGS)
+
+load_config() {
+	local v
+	declare -gA ENVSAVE=()
+	for v in "${CONF_VARS[@]}"; do [[ -v $v ]] && ENVSAVE[$v]=${!v}; done
+	# shellcheck disable=SC1090
+	[[ -f $ENV_FILE ]] && source "$ENV_FILE"
+	for v in "${!ENVSAVE[@]}"; do printf -v "$v" '%s' "${ENVSAVE[$v]}"; done # ortam değişkeni dosyadan baskın
+
+	: "${UE_ENGINE:=$HOME/IdeaProjects/UnrealEngine}"
+	if [[ -z ${UE_PROJECT:-} ]]; then
+		UE_PROJECT=$(find "$HOME" -maxdepth 5 -name 'ARRender.uproject' -not -path '*/.cache/*' -print -quit 2>/dev/null || true)
+	fi
+	: "${UE_PROJECT:=}" "${UE_MAP:=}" "${UE_ENV:=}"
+	: "${AR_DRONE:=192.168.2.10:80}" "${AR_LISTEN:=:80}" "${AR_STATUS:=127.0.0.1:9090}"
+	: "${RENDER_PORT:=7100}" "${WORKER_SOCK:=/tmp/ar-worker.sock}"
+	: "${WITH_AP:=1}" "${WITH_UNREAL:=1}" "${RUN_PROBE:=1}" "${GO_BUILD_FLAGS:=}" "${GATE_ARGS:=}"
+	export AR_DRONE AR_LISTEN AR_STATUS
+}
+
+write_default_config() {
+	[[ -f $ENV_FILE ]] && return 0
+	cat >"$ENV_FILE" <<EOF
+# scripts/ar.sh ayarları (otomatik üretildi; düzenle). Ortam değişkeni bunu geçersiz kılar.
+UE_ENGINE="$UE_ENGINE"            # kaynaktan derlenmiş Unreal Engine klasörü
+UE_PROJECT="$UE_PROJECT"          # .uproject tam yolu
+UE_MAP=""                          # boş: projede en son kaydedilen .umap (örn. /Game/Maps/Test)
+UE_ENV=""                          # editöre ek ortam (örn. SDL_VIDEODRIVER=x11)
+AR_DRONE="$AR_DRONE"              # GERÇEK drone (kablolu), host:port
+AR_LISTEN="$AR_LISTEN"            # proxy dinleme (RALPH'ın sandığı drone adresi: AP'deki 10.0.2.100:80)
+RENDER_PORT=$RENDER_PORT
+WITH_AP=$WITH_AP                  # 1: sahte drone AP'sini aç (wifi internet gider)
+WITH_UNREAL=$WITH_UNREAL          # 0: Unreal'sız, sahte kutu renderer
+RUN_PROBE=$RUN_PROBE              # 1: Unreal açılınca render_probe ile doğrula
+GATE_ARGS=""                       # ar-probe pair'e ek bayraklar, örn: -H x-fm-session=... -H mvc-caller=...
+# AP ayarı için ortam: SSID PASS CHANNEL AP_IF STA_IF (bkz. scripts/ap-up.sh)
+EOF
+	say "ayar dosyası üretildi: $ENV_FILE"
+}
+
+# ---------------------------------------------------------------------------------------------------- yardımcılar
+need_sudo() {
+	[[ $EUID -eq 0 ]] && return 0
+	command -v sudo >/dev/null || die "sudo yok"
+	sudo -n true 2>/dev/null || { say "sudo parolası gerekiyor (paket kurulumu / AP / setcap)"; sudo -v || die "sudo alınamadı"; }
+}
+
+wait_port() { # host port saniye [etiket]
+	local h=$1 p=$2 t=$3 i
+	for ((i = 0; i < t; i++)); do
+		if timeout 1 bash -c "exec 3<>/dev/tcp/$h/$p" 2>/dev/null; then return 0; fi
+		sleep 1
+	done
+	return 1
+}
+
+win_alive() { tmux has-session -t "$SESSION" 2>/dev/null && tmux list-windows -t "$SESSION" -F '#W' | grep -qx "$1"; }
+
+# start_win AD "komut": tmux penceresinde çalıştırır; log: .run/AD.log; aynı adlı pencere varsa yeniler.
+start_win() {
+	local name=$1 cmd=$2
+	cat >"$RUN/$name.sh" <<EOF
+#!/usr/bin/env bash
+cd "$ROOT"
+echo "[ar] \$(date +%T) $name başlıyor" | tee -a "$RUN/$name.log"
+$cmd 2>&1 | tee -a "$RUN/$name.log"
+echo "[ar] \$(date +%T) $name BİTTİ (çıkış: \${PIPESTATUS[0]})" | tee -a "$RUN/$name.log"
+read -r -p "[enter: pencereyi kapat] " _
+EOF
+	chmod +x "$RUN/$name.sh"
+	if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+		tmux new-session -d -s "$SESSION" -n "$name" "bash $RUN/$name.sh"
+	else
+		win_alive "$name" && tmux kill-window -t "$SESSION:$name"
+		tmux new-window -d -t "$SESSION:" -n "$name" "bash $RUN/$name.sh"
+	fi
+}
+
+proj_dir() { dirname "$UE_PROJECT"; }
+proj_name() { basename "$UE_PROJECT" .uproject; }
+unreal_running() { pgrep -f "UnrealEditor.*$(proj_name)" >/dev/null 2>&1; }
+
+stop_unreal() {
+	win_alive unreal && tmux kill-window -t "$SESSION:unreal" 2>/dev/null
+	if unreal_running; then
+		pkill -f "UnrealEditor.*$(proj_name)" 2>/dev/null
+		for _ in $(seq 1 20); do unreal_running || break; sleep 0.5; done
+		unreal_running && pkill -9 -f "UnrealEditor.*$(proj_name)" 2>/dev/null
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------------------------------- 1) paketler
+ensure_packages() {
+	step "1/9 paketler"
+	declare -A PKG=([go]=go [python3]=python [ffmpeg]=ffmpeg [tmux]=tmux [jq]=jq [curl]=curl [git]=git [rsync]=rsync)
+	[[ $WITH_AP == 1 ]] && PKG+=([hostapd]=hostapd [dnsmasq]=dnsmasq [iw]=iw)
+	[[ $WITH_UNREAL == 1 ]] && PKG+=([vulkaninfo]=vulkan-tools)
+	local missing=() c
+	for c in "${!PKG[@]}"; do command -v "$c" >/dev/null || missing+=("${PKG[$c]}"); done
+	if ((${#missing[@]})); then
+		if command -v pacman >/dev/null; then
+			say "eksik paketler kuruluyor: ${missing[*]}"
+			need_sudo
+			sudo pacman -S --needed --noconfirm "${missing[@]}" || die "pacman başarısız"
+		else
+			die "eksik paketler: ${missing[*]} (pacman yok; dağıtımına göre kur)"
+		fi
+	fi
+	local gv
+	gv=$(go version 2>/dev/null | sed -n 's/.*go1\.\([0-9]*\).*/\1/p')
+	[[ -n $gv && $gv -ge 24 ]] || die "Go 1.24+ gerekli (go version: $(go version 2>&1))"
+	if [[ $WITH_UNREAL == 1 ]]; then
+		vulkaninfo --summary 2>/dev/null | grep -qi "deviceType.*DISCRETE" || warn "Vulkan'da ayrık GPU görünmüyor (vulkaninfo --summary); Unreal yazılım render'a düşebilir"
+	fi
+	ok "paketler tamam"
+}
+
+# ---------------------------------------------------------------------------------------------------- 2) Go
+build_go() {
+	step "2/9 Go: ar-proxy ve ar-probe"
+	# shellcheck disable=SC2086
+	go build $GO_BUILD_FLAGS -tags pion -o ar-proxy ./cmd/ar-proxy || die "ar-proxy derlenemedi"
+	# shellcheck disable=SC2086
+	go build $GO_BUILD_FLAGS -tags pion -o ar-probe ./cmd/ar-probe || die "ar-probe derlenemedi"
+	local port=${AR_LISTEN##*:}
+	if [[ $port =~ ^[0-9]+$ && $port -lt 1024 ]] && command -v getcap >/dev/null; then
+		if ! getcap ar-proxy | grep -q cap_net_bind_service; then
+			need_sudo
+			sudo setcap cap_net_bind_service=+ep ./ar-proxy || warn "setcap başarısız: proxy :$port'u dinleyemeyebilir"
+		fi
+	fi
+	ok "ar-proxy, ar-probe derlendi"
+}
+
+# ---------------------------------------------------------------------------------------------------- 3) Python
+ensure_venv() {
+	step "3/9 Python ortamı (.venv)"
+	[[ -x .venv/bin/python ]] || python3 -m venv .venv || die "venv oluşturulamadı"
+	local h
+	h=$(sha256sum tools/arworker/requirements.txt | cut -d' ' -f1)
+	if [[ $(cat .venv/.req-hash 2>/dev/null) != "$h" ]]; then
+		say "pip bağımlılıkları kuruluyor"
+		.venv/bin/pip install -q -r tools/arworker/requirements.txt || die "pip install başarısız"
+		echo "$h" >.venv/.req-hash
+	fi
+	ok "venv hazır"
+}
+
+# ---------------------------------------------------------------------------------------------------- 4) Unreal
+plugin_hash() { (cd unreal/ARRenderServer && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
+
+set_alpha_ini() { # DefaultEngine.ini: r.PostProcessing.PropagateAlpha=2 (idempotent)
+	.venv/bin/python - "$1" <<'PY'
+import os, sys
+p = sys.argv[1]
+sec, key = "[/Script/Engine.RendererSettings]", "r.PostProcessing.PropagateAlpha"
+lines = open(p, encoding="utf-8").read().split("\n") if os.path.exists(p) else []
+try:
+    i = next(k for k, l in enumerate(lines) if l.strip() == sec)
+except StopIteration:
+    lines += ["", sec, f"{key}=2"]
+else:
+    j = i + 1
+    while j < len(lines) and not lines[j].strip().startswith("["):
+        if lines[j].split("=")[0].strip() == key:
+            lines[j] = f"{key}=2"
+            break
+        j += 1
+    else:
+        lines.insert(i + 1, f"{key}=2")
+os.makedirs(os.path.dirname(p), exist_ok=True)
+open(p, "w", encoding="utf-8").write("\n".join(lines).rstrip("\n") + "\n")
+PY
+}
+
+ensure_unreal() {
+	step "4/9 Unreal (motor, eklenti, ayarlar)"
+	[[ -d $UE_ENGINE ]] || die "Unreal Engine klasörü yok: $UE_ENGINE (scripts/ar.env içinde UE_ENGINE; klonlama için GitHub'da Epic hesabı bağlı olmalı)"
+	[[ -f $UE_PROJECT ]] || die "Unreal projesi bulunamadı (UE_PROJECT='$UE_PROJECT'). scripts/ar.env içinde .uproject yolunu ver"
+	local editor=$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor
+	if [[ ! -x $editor || ${REBUILD_UNREAL:-0} == 1 ]]; then
+		warn "Unreal Editor derlenecek (saatler sürebilir; terminali kapatma). Log: $RUN/engine-build.log"
+		(
+			cd "$UE_ENGINE" || exit 1
+			[[ -f .ar-setup-done ]] || { ./Setup.sh && touch .ar-setup-done; } || exit 1
+			./GenerateProjectFiles.sh || exit 1
+			make ShaderCompileWorker UnrealEditor
+		) 2>&1 | tee "$RUN/engine-build.log"
+		[[ -x $editor ]] || die "motor derlemesi başarısız (log: $RUN/engine-build.log)"
+	fi
+	ok "motor hazır: $editor"
+
+	local pdir pname plug_dst
+	pdir=$(proj_dir)
+	pname=$(proj_name)
+	plug_dst=$pdir/Plugins/ARRenderServer
+	local want have
+	want=$(plugin_hash)
+	have=$(cat "$pdir/.ar-plugin-hash" 2>/dev/null || true)
+	if [[ $want != "$have" || ! -d $plug_dst ]]; then
+		say "eklenti projeye senkronlanıyor: $plug_dst"
+		mkdir -p "$plug_dst"
+		rsync -a --delete --exclude Binaries --exclude Intermediate unreal/ARRenderServer/ "$plug_dst/" || die "eklenti kopyalanamadı"
+		rm -f "$pdir/.ar-plugin-hash" # derleme başarılı olunca yazılır
+	fi
+	if [[ ! -f $pdir/.ar-plugin-hash || ${REBUILD_UNREAL:-0} == 1 ]]; then
+		stop_unreal # editör açıkken modüller derlenemez ("Engine modules are out of date...")
+		say "proje + eklenti derleniyor: ${pname}Editor (log: $RUN/project-build.log)"
+		"$UE_ENGINE/Engine/Build/BatchFiles/Linux/Build.sh" "${pname}Editor" Linux Development -project="$UE_PROJECT" 2>&1 | tee "$RUN/project-build.log"
+		grep -q "Result: Succeeded" "$RUN/project-build.log" || die "proje derlemesi başarısız; hata satırları: grep -n 'error' $RUN/project-build.log | head"
+		echo "$want" >"$pdir/.ar-plugin-hash"
+	fi
+	set_alpha_ini "$pdir/Config/DefaultEngine.ini"
+	ok "proje hazır, PropagateAlpha=2 ayarlı"
+}
+
+detect_map() {
+	if [[ -n $UE_MAP ]]; then echo "$UE_MAP"; return 0; fi
+	local f
+	f=$(find "$(proj_dir)/Content" -name '*.umap' -not -path '*__External*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
+	[[ -n $f ]] || return 1
+	f=${f#"$(proj_dir)/Content/"}
+	echo "/Game/${f%.umap}"
+}
+
+start_unreal() {
+	step "5/9 Unreal başlat ve doğrula"
+	local map
+	map=$(detect_map) || die "projede kayıtlı harita (.umap) yok: Unreal'da haritayı (AR Render Server aktörüyle) kaydet ya da UE_MAP ver"
+	if wait_port 127.0.0.1 "$RENDER_PORT" 1; then
+		ok "render sunucusu zaten dinliyor (127.0.0.1:$RENDER_PORT)"
+	else
+		say "harita: $map"
+		start_win unreal "$UE_ENV \"$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor\" \"$UE_PROJECT\" \"$map\" -game -windowed -ResX=960 -ResY=540 -nosplash -log"
+		say "AR-RS/1 sunucusu bekleniyor (ilk açılışta shader derlemesi uzun sürebilir; en çok 15 dk)"
+		local i
+		for ((i = 0; i < 900; i++)); do
+			wait_port 127.0.0.1 "$RENDER_PORT" 1 && break
+			if ((i > 15)) && ! unreal_running; then
+				tail -n 25 "$RUN/unreal.log" 2>/dev/null
+				die "Unreal beklenmedik şekilde kapandı (log: $RUN/unreal.log). AR Render Server aktörü haritada mı?"
+			fi
+			((i % 30 == 29)) && say "... hâlâ bekleniyor (${i}s)"
+		done
+		wait_port 127.0.0.1 "$RENDER_PORT" 1 || die "render sunucusu 15 dk içinde açılmadı (log: $RUN/unreal.log)"
+		ok "render sunucusu dinliyor: 127.0.0.1:$RENDER_PORT"
+	fi
+	if [[ $RUN_PROBE == 1 ]]; then
+		say "render_probe (koordinat zinciri doğrulaması, kalibrasyon küpü açık olmalı)"
+		if .venv/bin/python tools/arworker/render_probe.py --addr "tcp:127.0.0.1:$RENDER_PORT" --scene scene.example.json --out "$RUN/probe_out" >"$RUN/probe.log" 2>&1; then
+			ok "render_probe GEÇTİ"
+		else
+			warn "render_probe KALDI (sorun olabilir; devam ediliyor). Çıktı: $RUN/probe.log, PNG'ler: $RUN/probe_out/"
+			tail -n 14 "$RUN/probe.log" >&2
+			warn "gerçek araç modeli kullanıyorsan IoU zaten düşer (kalibrasyon küpü kapalıysa beklenen)."
+		fi
+	fi
+}
+
+# ---------------------------------------------------------------------------------------------------- 6) AP
+ap_running() { [[ -f /run/ar-proxy/hostapd.pid ]] && kill -0 "$(cat /run/ar-proxy/hostapd.pid 2>/dev/null)" 2>/dev/null; }
+
+start_ap() {
+	step "6/9 sahte drone AP'si"
+	if ap_running; then
+		ok "AP zaten açık"
+	else
+		warn "AP açılıyor: wifi internet bırakılır (kart tek kanal). Kablolu internetin varsa etkilenmez. Geri almak: scripts/ar.sh down"
+		need_sudo
+		"$ROOT/scripts/ap-up.sh" || die "AP açılamadı (scripts/ap-up.sh çıktısına bak)"
+	fi
+	local dh=${AR_DRONE%:*}
+	if ping -c1 -W2 "$dh" >/dev/null 2>&1; then ok "drone erişilebilir: $dh"; else warn "drone ($dh) ping'e yanıt vermiyor: kablo/IP kontrol et (AR_DRONE). Proxy yine de başlatılıyor."; fi
+}
+
+# ---------------------------------------------------------------------------------------------------- 7-8) worker + proxy
+pick_scene() {
+	SCENE=scene.json
+	if ! .venv/bin/python - <<'PY' 2>/dev/null; then
+import json, sys
+sys.path.insert(0, "tools/p0")
+import scenefile as sf
+s = sf.load("scene.json")
+assert "camera" in s and "car" in s
+PY
+		SCENE=scene.example.json
+		warn "scene.json yok ya da eski şemalı: ÖRNEK sahne kullanılıyor ($SCENE). Tag konumları gerçek değil: poz sonuçları anlamsız olur. Yeni şemaya geçir (docs/STATUS.md, scene.example.json)."
+	fi
+}
+
+start_worker() {
+	step "7/9 worker"
+	local rend="box"
+	[[ $WITH_UNREAL == 1 ]] && rend="tcp:127.0.0.1:$RENDER_PORT"
+	start_win worker "source .venv/bin/activate && cd tools/arworker && AR_ENCODER=\${AR_ENCODER:-auto} python3 worker.py --listen \"$WORKER_SOCK\" --renderer \"$rend\""
+	local i
+	for ((i = 0; i < 30; i++)); do [[ -S $WORKER_SOCK ]] && break; sleep 0.5; done
+	[[ -S $WORKER_SOCK ]] || { tail -n 15 "$RUN/worker.log" 2>/dev/null; die "worker soketi oluşmadı: $WORKER_SOCK"; }
+	ok "worker dinliyor: $WORKER_SOCK (renderer=$rend)"
+}
+
+start_proxy() {
+	step "8/9 proxy"
+	pick_scene
+	start_win proxy "AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" ./ar-proxy"
+	if wait_port "${AR_STATUS%:*}" "${AR_STATUS##*:}" 20; then
+		ok "proxy ayakta: dinleme $AR_LISTEN -> drone $AR_DRONE (sahne: $SCENE)"
+	else
+		tail -n 15 "$RUN/proxy.log" 2>/dev/null
+		die "proxy başlamadı (log: $RUN/proxy.log)"
+	fi
+}
+
+# ---------------------------------------------------------------------------------------------------- komutlar
+cmd_status() {
+	local w
+	echo "${B}tmux oturumu '$SESSION':${N}"
+	if tmux has-session -t "$SESSION" 2>/dev/null; then tmux list-windows -t "$SESSION" -F '  #{window_name}'; else echo "  (yok)"; fi
+	echo "${B}portlar:${N}"
+	for w in "127.0.0.1 $RENDER_PORT render(Unreal)" "${AR_STATUS%:*} ${AR_STATUS##*:} proxy-status"; do
+		# shellcheck disable=SC2086
+		set -- $w
+		if wait_port "$1" "$2" 1; then echo "  ${G}açık${N}  $3 ($1:$2)"; else echo "  ${R}kapalı${N} $3 ($1:$2)"; fi
+	done
+	[[ -S $WORKER_SOCK ]] && echo "  ${G}açık${N}  worker ($WORKER_SOCK)" || echo "  ${R}kapalı${N} worker ($WORKER_SOCK)"
+	ap_running && echo "  ${G}açık${N}  sahte drone AP" || echo "  ${Y}kapalı${N} sahte drone AP"
+	if command -v jq >/dev/null && s=$(curl -s --max-time 2 "http://$AR_STATUS/status"); then
+		echo "${B}proxy /status:${N}"
+		echo "$s" | jq -r '"  oturum  ws=\(.ws_sessions) drone_video=\(.drone_streaming_sessions)  AU=\(.video_aus) SEI=\(.video_aus_with_sei)",
+			"  worker  aktif_oturum=\(.worker.active_sessions // "-") çıkış=\(.worker.outputs // "-") düşüş=\(.worker.fallbacks // "-") süre_p95_ms=\(.worker.worker_total_ms.p95 // "-")",
+			"  saat    senkron=\(.clock.synced // false) belirsizlik_ms=\(.clock.uncertainty_ms // "-")",
+			"  gecikme yakalanma->proxy çıkış p95 ms=\(.relay.capture_to_proxy_out_ms.p95 // "-")"'
+	fi
+}
+
+cmd_down() {
+	step "kapatılıyor"
+	tmux has-session -t "$SESSION" 2>/dev/null && tmux kill-session -t "$SESSION" && ok "tmux oturumu kapandı"
+	if [[ -f $UE_PROJECT ]]; then stop_unreal; fi
+	rm -f "$WORKER_SOCK"
+	if ap_running; then
+		need_sudo
+		"$ROOT/scripts/ap-down.sh" && ok "AP kapandı, wifi geri alınıyor"
+	fi
+	ok "tamam"
+}
+
+cmd_logs() {
+	local f="$RUN/${1:-proxy}.log"
+	[[ -f $f ]] || die "log yok: $f (unreal|worker|proxy)"
+	exec tail -n 60 -f "$f"
+}
+
+cmd_probe() {
+	ensure_venv
+	exec .venv/bin/python tools/arworker/render_probe.py --addr "tcp:127.0.0.1:$RENDER_PORT" --scene scene.example.json --out "$RUN/probe_out"
+}
+
+cmd_gate() { # eşli gecikme ölçümü: doğrudan drone vs proxy
+	[[ -x ./ar-probe ]] || die "ar-probe yok: önce scripts/ar.sh setup"
+	local pport=${AR_LISTEN##*:}
+	say "eşli gecikme ölçümü 60 sn (drone ${AR_DRONE} <-> proxy 127.0.0.1:$pport); RALPH başka izleyici olarak bağlı olmamalı"
+	# shellcheck disable=SC2086
+	./ar-probe pair -direct "ws://$AR_DRONE/ws/ext" -proxy "ws://127.0.0.1:$pport/ws/ext" -dur 60s -out "$RUN/gate.json" $GATE_ARGS
+}
+
+cmd_setup() {
+	ensure_packages
+	build_go
+	ensure_venv
+	[[ $WITH_UNREAL == 1 ]] && ensure_unreal
+	ok "kurulum tamam. Başlatmak için: scripts/ar.sh up"
+}
+
+cmd_up() {
+	local a
+	for a in "$@"; do
+		case $a in
+		--no-ap) WITH_AP=0 ;;
+		--no-unreal) WITH_UNREAL=0 ;;
+		--no-probe) RUN_PROBE=0 ;;
+		--rebuild-unreal) REBUILD_UNREAL=1 ;;
+		*) die "bilinmeyen seçenek: $a" ;;
+		esac
+	done
+	cmd_setup
+	[[ $WITH_UNREAL == 1 ]] && start_unreal
+	[[ $WITH_AP == 1 ]] && start_ap
+	start_worker
+	start_proxy
+	step "9/9 özet"
+	cmd_status
+	echo
+	ok "hazır. RALPH'ı sahte drone AP'sine bağla; loglar: tmux attach -t $SESSION   (pencere değiştir: Ctrl+b n; çık: Ctrl+b d)"
+	echo "   durum: scripts/ar.sh status   gecikme kapısı: scripts/ar.sh gate   kapat: scripts/ar.sh down"
+}
+
+main() {
+	local cmd=${1:-up}
+	[[ $# -gt 0 ]] && shift
+	case $cmd in help | -h | --help) sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 0 ;; esac
+	load_config
+	write_default_config
+	case $cmd in
+	up) cmd_up "$@" ;;
+	setup) cmd_setup ;;
+	status) cmd_status ;;
+	down) cmd_down ;;
+	logs) cmd_logs "$@" ;;
+	probe) cmd_probe ;;
+	gate) cmd_gate ;;
+	*) die "bilinmeyen komut: $cmd (up|setup|status|down|logs|probe|gate)" ;;
+	esac
+}
+main "$@"

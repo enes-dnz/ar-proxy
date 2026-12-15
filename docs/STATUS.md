@@ -50,6 +50,11 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 - `grpcproxy.frameTap` 16 MiB'den büyük çerçevede izlemeyi bırakıyor (veri aynen geçer).
 - Kayıt: drone yanıtları (`AR_TAP`), drone video akışı (`video.h264`), codec/fmtp ve SDP tanı olayları, `/status` içinde `video_aus` sayaçları.
 
+## Tek komutla çalıştırma (2026-12-15)
+`scripts/ar.sh` (bkz. README): paketleri tamamlar, proxy/ar-probe derler, venv kurar, Unreal motorunu (yoksa) ve proje+eklentiyi derler, `PropagateAlpha=2` ayarını yazar,
+Unreal'ı başlatıp `render_probe` ile doğrular, sahte drone AP'sini açar, worker ve proxy'yi tmux'ta başlatır. `scripts/test-ar.sh` akışı sahte Unreal ile sınar (13 kontrol).
+Gerçek pacman/hostapd/Unreal derlemesi/Wi-Fi bu betikle burada denenemedi; mantık stub'larla sınandı.
+
 ## Kalan işler (proxy kapsamı)
 **Kod**
 1. Unreal tarafı: motor ve eklenti derlendi, sunucu dinliyor. Sıradaki: `render_probe.py` ile koordinat doğrulaması (kalibrasyon küpü, `unreal/README.md` §5),
