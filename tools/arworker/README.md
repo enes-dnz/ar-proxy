@@ -3,7 +3,10 @@
 ar-proxy'nin (Go) piksel işini yapan süreci. Protokol: `docs/WORKER.md`.
 
 ```
-pip install -r requirements.txt
+# Arch gibi dağıtımlarda sistem Python'una pip izin vermez (PEP 668): sanal ortam kur (deponun kökünde)
+python3 -m venv .venv && source .venv/bin/activate     # her yeni terminalde: source .venv/bin/activate
+pip install -r tools/arworker/requirements.txt
+cd tools/arworker
 python3 worker.py --listen /tmp/ar-worker.sock        # proxy: AR_WORKER=/tmp/ar-worker.sock ./ar-proxy
 python3 selftest.py                                    # Go'suz uçtan uca ölçüm (sentetik, doğru cevap bilinen)
 ```

@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 synth_out/
 tools/p0/*.pdf
+.venv/
+probe_out/

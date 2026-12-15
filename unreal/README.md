@@ -1,7 +1,8 @@
 # Unreal renderer (AR-RS/1 sunucusu), adım adım
 
-**Durum:** worker tarafı (istemci, protokol, sahte sunucu, doğrulama aracı) testli. Bu klasördeki C++ eklenti **derlenmedi ve denenmedi**:
-ilk derlemede hata çıkabilir (API adları sürümler arasında değişir). Hata çıktısını ar-proxy deposuna/bana yapıştır.
+**Durum:** worker tarafı (istemci, protokol, sahte sunucu, doğrulama aracı) testli. C++ eklenti Arch Linux + UE 5.x kaynak derlemesinde derlendi ve
+`AR-RS/1 dinleniyor` loglanıyor; koordinat zincirinin Unreal'da doğruluğu `render_probe.py` ile §5'te sınanır. Başka sürümde derleme hatası çıkarsa
+API adları sürümler arası değişebilir: hata çıktısını ar-proxy deposuna bildir.
 Protokol: `docs/RENDER_PROTOCOL.md`.
 
 ## 1. Gereksinimler
@@ -16,6 +17,14 @@ cp -r <ar-proxy>/unreal/ARRenderServer <Proje>/Plugins/
 ```
 Projeyi derle (editörden "Compile" ya da `make <Proje>Editor`), editörü aç; Plugins penceresinde *AR Render Server* etkin olmalı.
 
+**"Engine modules are out of date and cannot be compiled while the engine is running"** (editör "missing modules" derken): editörü kapat ve terminalden derle,
+motorun eskimiş modülleri de derlenir (ilk seferde uzun sürer; `tmux` içinde çalıştır):
+```
+<Motor>/Engine/Build/BatchFiles/Linux/Build.sh <Proje>Editor Linux Development -project="<Proje>/<Proje>.uproject" 2>&1 | tee build.log
+<Motor>/Engine/Binaries/Linux/UnrealEditor "<Proje>/<Proje>.uproject"
+```
+İlk açılışta shader derlemesi de uzun sürer; sonraki açılışlar DerivedDataCache'ten hızlıdır.
+
 ## 3. Alfa kanalı (şeffaf zemin için şart)
 `<Proje>/Config/DefaultEngine.ini`:
 ```
@@ -28,6 +37,9 @@ her yerde opak gelir; `render_probe.py` "server px" sayısı tüm kareyi göster
 ## 4. Harita
 1. Boş level; **DirectionalLight** (güneş: `scene.json` `light.sun_az_deg` / `sun_elev_deg`), **SkyLight** (cubemap/HDRI ya da Captured Scene).
 2. **AARRenderServerActor** (Place Actors → "AR Render Server") ekle. Özellikler: `Port` 7100, `bUseCalibrationBox` ✔ (ilk doğrulama için), `ExposureBias` 0.
+   Özellikler yalnızca aktör haritada SEÇİLİYKEN Details panelinde "AR" bölümünde görünür (bulamazsan Details arama kutusuna `Calibration` yaz;
+   aktör Place Actors'ta çıkmazsa Content Browser → Settings → Show C++ Classes → `ARRenderServer/Public/ARRenderServerActor`'ı sürükle).
+   Aktörün/ışıkların konumu önemsizdir: kamera her karede worker'ın pozuna taşınır; küpü ve aracı eklenti kendisi yerleştirir (elle küp/araç koyma).
 3. Editor Preferences → General → Performance → **"Use Less CPU when in Background" kapalı** (yoksa odak başka pencerede kare hızı düşer, gecikme artar).
 4. Play (PIE) ya da *Standalone Game*. Log: `AR-RS/1 dinleniyor: port 7100`.
 
@@ -35,7 +47,8 @@ her yerde opak gelir; `render_probe.py` "server px" sayısı tüm kareyi göster
 ```
 python3 tools/arworker/render_probe.py --addr tcp:127.0.0.1:7100 --out probe_out
 ```
-Beklenen: `PROBE: GEÇTİ` (IoU ≥ 0.9 her pozda). PNG'lerde sol sunucu, sağ referans.
+(Python bağımlılıkları için `tools/arworker/README.md`'deki venv adımı. Probe yalnızca kamera/araç bölümlerini okur; eski şemalı `scene.json`'da
+`scene.example.json`'a uyarıyla döner.) Beklenen: `PROBE: GEÇTİ` (IoU ≥ 0.9 her pozda). PNG'lerde sol sunucu, sağ referans.
 
 | belirti | olası sebep |
 |---|---|
