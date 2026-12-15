@@ -259,10 +259,30 @@ detect_map() {
 	echo "/Game/${f%.umap}"
 }
 
+# automap: kayıtlı harita yoksa Unreal içinde Python script'iyle /Game/Maps/ARMap kurulup kaydedilir (tıklama gerekmez).
+automap() {
+	local editor=$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor res=$RUN/automap.result
+	say "harita yok: Unreal içinde otomatik kuruluyor (editör kısa süre açılıp kendiliğinden kapanır; en çok 10 dk). Log: $RUN/automap.log"
+	stop_unreal
+	rm -f "$res"
+	# shellcheck disable=SC2086
+	env $UE_ENV AR_MAP_RESULT="$res" AR_RENDER_PORT="$RENDER_PORT" timeout 600 "$editor" "$UE_PROJECT" \
+		-ExecutePythonScript="$ROOT/unreal/tools/make_map.py" -nosplash -log >"$RUN/automap.log" 2>&1
+	if [[ $(cat "$res" 2>/dev/null) == OK ]] && detect_map >/dev/null; then
+		ok "harita kuruldu ve kaydedildi: $(detect_map)"
+		return 0
+	fi
+	warn "otomatik harita başarısız: $(head -c 400 "$res" 2>/dev/null) (ayrıntı: $RUN/automap.log; Python Editor Script Plugin etkin mi?)"
+	return 1
+}
+
 start_unreal() {
 	step "5/9 Unreal başlat ve doğrula"
 	local map editor=$UE_ENGINE/Engine/Binaries/Linux/UnrealEditor cmd waitmsg
 	map=$(detect_map) || map=""
+	if [[ -z $map && ${AR_AUTOMAP:-1} == 1 ]] && ! wait_port 127.0.0.1 "$RENDER_PORT" 1; then
+		automap && map=$(detect_map) || map=""
+	fi
 	if wait_port 127.0.0.1 "$RENDER_PORT" 1; then
 		ok "render sunucusu zaten dinliyor (127.0.0.1:$RENDER_PORT)"
 	else

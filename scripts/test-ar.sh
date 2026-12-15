@@ -22,6 +22,11 @@ has() { grep -q -- "$1" <<<"$OUT"; }
 mkdir -p "$T/UE/Engine/Binaries/Linux" "$T/UE/Engine/Build/BatchFiles/Linux" "$T/proj/Content/Maps" "$T/proj/Config" "$T/bin"
 cat >"$T/UE/Engine/Binaries/Linux/UnrealEditor" <<EOS
 #!/usr/bin/env bash
+# sahte editör: -ExecutePythonScript ise haritayı "kurar" (ya da AR_STUB_AUTOMAP_FAIL=1 ile başarısız olur) ve çıkar
+if [[ "\$*" == *ExecutePythonScript* ]]; then
+	if [[ -n "\${AR_STUB_AUTOMAP_FAIL:-}" ]]; then echo "Python hatası (sahte)" > "\$AR_MAP_RESULT"; exit 0; fi
+	mkdir -p "$T/proj/Content/Maps" && touch "$T/proj/Content/Maps/ARMap.umap" && echo OK > "\$AR_MAP_RESULT"; exit 0
+fi
 exec_py=$ROOT/.venv/bin/python; [[ -x \$exec_py ]] || exec_py=python3
 \$exec_py $ROOT/tools/arworker/mock_render_server.py --listen tcp:127.0.0.1:$RP
 EOS
@@ -60,10 +65,20 @@ check "tmux oturumu kapandı" bash -c "! tmux has-session -t '$AR_TMUX_SESSION' 
 check "worker soketi silindi" bash -c "[[ ! -S '$WORKER_SOCK' ]]"
 check "render portu kapandı" bash -c "! timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$RP' 2>/dev/null"
 
-echo "== haritasız proje (ilk kurulum): editör normal modda açılmalı, betik ölmemeli"
-rm -f "$T/proj/Content/Maps/Test.umap"
+echo "== haritasız proje: otomatik harita kurulmalı (Python script)"
+"$ROOT/scripts/ar.sh" down >/dev/null 2>&1
+rm -f "$T/proj/Content/Maps/"*.umap
 OUT=$("$ROOT/scripts/ar.sh" up --no-probe 2>&1)
-check "kayıtlı harita yok uyarısı" has "kayıtlı harita (.umap) yok"
+check "otomatik harita çalıştı" has "harita kuruldu ve kaydedildi: /Game/Maps/ARMap"
+check "harita kaydedildi" test -f "$T/proj/Content/Maps/ARMap.umap"
+check "ve zincir ayakta" has "hazır. RALPH"
+
+echo "== otomatik harita başarısız: editör normal modda açılmalı, betik ölmemeli"
+"$ROOT/scripts/ar.sh" down >/dev/null 2>&1
+rm -f "$T/proj/Content/Maps/"*.umap
+OUT=$(AR_STUB_AUTOMAP_FAIL=1 "$ROOT/scripts/ar.sh" up --no-probe 2>&1)
+check "başarısızlık bildirildi" has "otomatik harita başarısız"
+check "normal modda açıldı" has "kayıtlı harita (.umap) yok"
 check "yine de ayağa kalktı" has "hazır. RALPH"
 
 echo

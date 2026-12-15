@@ -35,6 +35,11 @@ Editörü yeniden başlat (Project Settings → Rendering → "Enable alpha chan
 her yerde opak gelir; `render_probe.py` "server px" sayısı tüm kareyi gösterir.
 
 ## 4. Harita
+**Otomatik (önerilen, tıklamasız):** `scripts/ar.sh` kayıtlı harita bulamazsa Unreal içinde `unreal/tools/make_map.py`'yi çalıştırır:
+DirectionalLight + SkyLight + AR Render Server (Port 7100, Use Calibration Box açık) ile `/Game/Maps/ARMap`'i kurup kaydeder ve editörü kapatır
+(`AR_AUTOMAP=0` ile kapatılır). Python Editor Script Plugin etkin olmalı (UE5'te varsayılan). Denenmedi: API adları sürüme göre değişebilir; başarısız olursa
+betik editörü normal modda açıp aşağıdaki elle kurulumu ister. Elle kurulum:
+
 1. Boş level; **DirectionalLight** (güneş: `scene.json` `light.sun_az_deg` / `sun_elev_deg`), **SkyLight** (cubemap/HDRI ya da Captured Scene).
 2. **AARRenderServerActor** (Place Actors → "AR Render Server") ekle. Özellikler: `Port` 7100, `bUseCalibrationBox` ✔ (ilk doğrulama için), `ExposureBias` 0.
    Özellikler yalnızca aktör haritada SEÇİLİYKEN Details panelinde "AR" bölümünde görünür (bulamazsan Details arama kutusuna `Calibration` yaz;
