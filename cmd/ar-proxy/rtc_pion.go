@@ -65,6 +65,9 @@ func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Se
 				seiAUs.Add(1)
 				now := time.Now()
 				relayStats.SEI(now, st.TsMonoNs)
+				if telem != nil {
+					telem.Submit(st.Seq, st.TsMonoNs)
+				}
 				if ms, ok := captureAgeMs(st.TsMonoNs, now); ok {
 					relayStats.CaptureIn(ms)
 				}

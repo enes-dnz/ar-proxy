@@ -55,6 +55,10 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 Unreal'ı başlatıp `render_probe` ile doğrular, sahte drone AP'sini açar, worker ve proxy'yi tmux'ta başlatır. `scripts/test-ar.sh` akışı sahte Unreal ile sınar (13 kontrol).
 Gerçek pacman/hostapd/Unreal derlemesi/Wi-Fi bu betikle burada denenemedi; mantık stub'larla sınandı.
 
+## Dünyaya çapalama (marker görünmese de araç sabit): `docs/ANCHOR.md`
+Aşama 1 hazır: `AR_TELEMETRY=1` ile kare başına drone durumu (`GetSyncData`: quaternion, EKF konumu, gimbal, reset sayaçları) kayda yazılır.
+Sıradaki: çevrimdışı montaj kestirimi + odometri kalite raporu, sonra worker'da canlı kaynaştırma. SLAM şimdilik gerekmiyor (gerekçe ANCHOR.md'de).
+
 ## Kalan işler (proxy kapsamı)
 **Kod**
 1. Unreal tarafı: motor ve eklenti derlendi, sunucu dinliyor. Sıradaki: `render_probe.py` ile koordinat doğrulaması (kalibrasyon küpü, `unreal/README.md` §5),

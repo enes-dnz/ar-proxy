@@ -368,7 +368,7 @@ start_worker() {
 start_proxy() {
 	step "8/9 proxy"
 	pick_scene
-	start_win proxy "AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" ./ar-proxy"
+	start_win proxy "AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" AR_TELEMETRY=\"${AR_TELEMETRY:-0}\" AR_PROBE_HEADERS=\"${AR_PROBE_HEADERS:-}\" ./ar-proxy"
 	if wait_port "${AR_STATUS%:*}" "${AR_STATUS##*:}" 20; then
 		ok "proxy ayakta: dinleme $AR_LISTEN -> drone $AR_DRONE (sahne: $SCENE)"
 	else

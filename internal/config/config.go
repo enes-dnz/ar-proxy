@@ -37,6 +37,7 @@ type Config struct {
 
 	// Saat ofseti sondası (GetSyncData). ClockSyncS == 0 ise kapalı.
 	ClockSyncS   int      // sonda aralığı, sn (AR_CLOCKSYNC_S, varsayılan 2; 0 = kapalı)
+	Telemetry    bool     // AR_TELEMETRY=1: her kare için drone durumunu (GetSyncData) kaydet (docs/ANCHOR.md)
 	ProbeHeaders []string // "ad=değer" (AR_PROBE_HEADERS): drone gRPC kimlik başlıkları gerekiyorsa (x-fm-session, mvc-caller...)
 }
 
@@ -63,6 +64,7 @@ func Load() Config {
 
 		ClockSyncS:   atoi0(env("AR_CLOCKSYNC_S", "2"), 2),
 		ProbeHeaders: split(env("AR_PROBE_HEADERS", "")),
+		Telemetry:    env("AR_TELEMETRY", "0") == "1",
 	}
 }
 

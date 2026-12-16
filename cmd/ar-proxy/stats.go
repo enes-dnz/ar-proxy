@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"sky/tools/ar-proxy/internal/clocksync"
+	"sky/tools/ar-proxy/internal/dronepose"
 	"sky/tools/ar-proxy/internal/latency"
 )
 
@@ -13,6 +14,9 @@ var videoAUs, seiAUs atomic.Uint64
 
 // relayStats röle (P1) gecikme/kayıp ölçümü; /status içinde "relay" altında yayınlanır.
 var relayStats = latency.New()
+
+// telem (AR_TELEMETRY=1): her video karesi için drone durumunu kayda yazar; nil ise kapalı (Submit nil güvenli değil: önce kontrol et).
+var telem *dronepose.Recorder
 
 // clk drone CLOCK_MONOTONIC ekseni <-> bu süreç ofseti (GetSyncData sondası, bkz. internal/clocksync).
 var clk = &clocksync.Estimator{}

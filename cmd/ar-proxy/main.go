@@ -16,6 +16,7 @@ import (
 	"sky/tools/ar-proxy/internal/camws"
 	"sky/tools/ar-proxy/internal/clocksync"
 	"sky/tools/ar-proxy/internal/config"
+	"sky/tools/ar-proxy/internal/dronepose"
 	"sky/tools/ar-proxy/internal/grpcproxy"
 	"sky/tools/ar-proxy/internal/recorder"
 	"sky/tools/ar-proxy/internal/scene"
@@ -66,6 +67,18 @@ func main() {
 		log.Printf("saat ofseti sondası AÇIK (GetSyncData, %d sn)", cfg.ClockSyncS)
 	}
 
+	if cfg.Telemetry {
+		hdr := http.Header{}
+		for _, kv := range cfg.ProbeHeaders {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				hdr.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+			}
+		}
+		telem = dronepose.NewRecorder(dronepose.NewClient(cfg.Drone, hdr), func(kind string, v map[string]any) { rec.Event(kind, v) }, log.Printf)
+		go telem.Run(ctx)
+		log.Printf("telemetri kaydı AÇIK: her kare için GetSyncData -> events.jsonl \"telemetry\" (docs/ANCHOR.md)")
+	}
+
 	grpc := grpcproxy.New(cfg.Drone, rec)
 	grpc.RecordResponses = cfg.Tap
 
@@ -95,7 +108,7 @@ func main() {
 				"ws_sessions": relay.Sessions.Load(), "drone_streaming_sessions": relay.Streaming.Load(),
 				"video_aus": videoAUs.Load(), "video_aus_with_sei": seiAUs.Load(),
 				"rec_video_dropped": rec.VideoDropped(), "rec_event_dropped": rec.EventDropped(),
-				"relay": relayStats.Snapshot(), "worker": procSnapshot(), "clock": clk.Snapshot(),
+				"relay": relayStats.Snapshot(), "worker": procSnapshot(), "clock": clk.Snapshot(), "telemetry": telem.Snapshot(),
 				"rec_video_ar_dropped": rec.VideoARDropped(),
 			})
 		})
