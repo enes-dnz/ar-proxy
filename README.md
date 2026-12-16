@@ -15,6 +15,17 @@ AR_DRONE=10.0.2.100:80 AR_LISTEN=:80 ./ar-proxy   # :80 için setcap cap_net_bin
 ```
 Ortam: `AR_LISTEN, AR_DRONE, AR_REC_DIR, AR_STATUS (127.0.0.1:9090/status), AR_SCENE, AR_TAP, AR_WORKER (boşsa P2 kapalı), AR_ENC_KBPS, AR_ENC_GOP, AR_FPS, AR_CLOCKSYNC_S, AR_PROBE_HEADERS` (varsayılan `GetStreamQuality,GetStatus`: yolu bu alt dizgileri içeren RPC'lerin drone yanıtları `events.jsonl`'e yazılır).
 
+## Ağ topolojisi (varsayılan: drone Wi-Fi'dan)
+```
+drone (hotspot MVCSKYLITE-xxxx, 2.4 GHz) --Wi-Fi--> PC wlan0 (istemci) -> ar-proxy -> PC ap0 (MVCSKYLITE-AR, AYNI kart, AYNI kanal) --Wi-Fi--> RALPH tableti
+                                                      PC Ethernet = internet (drone ağına varsayılan rota verilmez)
+```
+`scripts/ar.sh` drone ağını tarar (`MVCSKYLITE-*`), seçtirir (`scripts/ar.sh drone`, `up --drone SSID`; seçim `scripts/ar.env`'e kaydedilir), NetworkManager profiliyle bağlanır
+(`ipv4.never-default`, güç tasarrufu kapalı), drone adresini ağ geçidinden bulur, AP'yi drone'un kanalında açar ve AP alt ağını drone'unkiyle çakışmayacak şekilde seçer
+(RALPH drone'u ağ geçidinden bulur, adres serbesttir). Kart "managed + AP, tek kanal" kombinasyonunu desteklemeli (`iw list | grep -A8 'valid interface combinations'`).
+Kablolu eski düzen: `DRONE_LINK=eth` (drone 192.168.2.10 kablolu, AP için Wi-Fi bırakılır).
+**Dikkat:** aynı kartta iki bağlantı aynı kanalı/zaman diliminin paylaşır; gecikmeyi `scripts/ar.sh gate` ile ölç. Gerekirse AP için ikinci (USB) Wi-Fi adaptörü kullan.
+
 ## Tek komutla her şey: `scripts/ar.sh`
 ```
 scripts/ar.sh            # = up: paketler, Go derleme, venv, Unreal (derle/başlat), AP, worker, proxy

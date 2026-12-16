@@ -2,15 +2,17 @@
 # ar.sh: AR zincirinin hepsini tek komutla hazırlar ve başlatır.
 #
 #   scripts/ar.sh                 # = up
-#   scripts/ar.sh up [--no-ap] [--no-unreal] [--no-probe] [--rebuild-unreal]
+#   scripts/ar.sh up [--no-ap] [--no-unreal] [--no-probe] [--rebuild-unreal] [--no-wifi] [--drone SSID] [--choose-drone]
 #   scripts/ar.sh setup           # yalnızca kurulum/derleme (internet gerekenler); hiçbir şey başlatmaz
+#   scripts/ar.sh drone           # drone Wi-Fi ağını tara/seç/kaydet
 #   scripts/ar.sh status | down | logs [unreal|worker|proxy] | probe | gate
 #
 # up sırası (internet gerektirenler EN BAŞTA: sahte AP açılınca wifi internet gider):
 #   1) eksik paketler (pacman)   2) Go: ar-proxy + ar-probe   3) Python venv + bağımlılıklar
 #   4) Unreal: motor derli mi, eklenti projeye senkron + derleme, alfa ayarı
 #   5) Unreal'ı başlat, port 7100'ü bekle, render_probe ile doğrula
-#   6) sahte drone AP'si (scripts/ap-up.sh)   7) worker   8) proxy   9) özet
+#   6) drone Wi-Fi'ına bağlan (SSID seç; DRONE_LINK=wifi) ve sahte drone AP'sini AYNI kartta, AYNI kanalda aç (scripts/ap-up.sh)
+#   7) worker   8) proxy   9) özet
 # Her şey tmux oturumu "ar" içinde pencereler olarak çalışır: `tmux attach -t ar`. Loglar: .run/*.log
 #
 # Ayarlar: scripts/ar.env (ilk çalıştırmada otomatik üretilir, düzenleyebilirsin). Ortam değişkeni dosyadan önceliklidir.
@@ -32,7 +34,8 @@ die() { echo "${R}[ar] HATA:${N} $*" >&2; exit 1; }
 step() { echo; echo "${B}== $* ==${N}"; }
 
 # ---------------------------------------------------------------------------------------------------- ayarlar
-CONF_VARS=(UE_ENGINE UE_PROJECT UE_MAP UE_ENV AR_DRONE AR_LISTEN AR_STATUS RENDER_PORT WORKER_SOCK WITH_AP WITH_UNREAL RUN_PROBE GO_BUILD_FLAGS GATE_ARGS)
+CONF_VARS=(UE_ENGINE UE_PROJECT UE_MAP UE_ENV AR_DRONE AR_LISTEN AR_STATUS RENDER_PORT WORKER_SOCK WITH_AP WITH_UNREAL RUN_PROBE GO_BUILD_FLAGS GATE_ARGS
+	DRONE_LINK DRONE_SSID DRONE_SSID_PATTERN DRONE_PASS DRONE_PORT DRONE_ADDR STA_IF AP_IF AP_SSID AP_PASS AP_ADDR AP_UP AP_DOWN)
 
 load_config() {
 	local v
@@ -47,9 +50,26 @@ load_config() {
 		UE_PROJECT=$(find "$HOME" -maxdepth 5 -name 'ARRender.uproject' -not -path '*/.cache/*' -print -quit 2>/dev/null || true)
 	fi
 	: "${UE_PROJECT:=}" "${UE_MAP:=}" "${UE_ENV:=}"
-	: "${AR_DRONE:=192.168.2.10:80}" "${AR_LISTEN:=:80}" "${AR_STATUS:=127.0.0.1:9090}"
+	: "${AR_LISTEN:=:80}" "${AR_STATUS:=127.0.0.1:9090}"
 	: "${RENDER_PORT:=7100}" "${WORKER_SOCK:=/tmp/ar-worker.sock}"
 	: "${WITH_AP:=1}" "${WITH_UNREAL:=1}" "${RUN_PROBE:=1}" "${GO_BUILD_FLAGS:=}" "${GATE_ARGS:=}"
+	: "${DRONE_LINK:=wifi}" "${DRONE_SSID:=}" "${DRONE_SSID_PATTERN:=MVCSKYLITE-}" "${DRONE_PASS:=}" "${DRONE_PORT:=80}" "${DRONE_ADDR:=}"
+	: "${STA_IF:=}" "${AP_IF:=ap0}" "${AP_SSID:=MVCSKYLITE-AR}" "${AP_PASS:=}" "${AP_ADDR:=}"
+	: "${AP_UP:=$ROOT/scripts/ap-up.sh}" "${AP_DOWN:=$ROOT/scripts/ap-down.sh}"
+	if [[ $DRONE_LINK == eth ]]; then
+		: "${AR_DRONE:=192.168.2.10:80}" # drone PC'ye kablolu (eno1)
+	else
+		if [[ -n ${AR_DRONE:-} && ! -v "ENVSAVE[AR_DRONE]" ]]; then
+			WARN_LEGACY_DRONE=$AR_DRONE # eski (kablolu) ayar dosyasındaki değer Wi-Fi modunda yok sayılır; Wi-Fi'dan bulunur
+			unset AR_DRONE
+		fi
+		[[ -n $DRONE_ADDR ]] && AR_DRONE=$DRONE_ADDR
+		if [[ -z ${AR_DRONE:-} && -f $RUN/net.env ]]; then
+			# shellcheck disable=SC1091
+			source "$RUN/net.env" # önceki 'up'ın bulduğu drone adresi (status/gate/probe için)
+		fi
+	fi
+	: "${AR_DRONE:=}"
 	export AR_DRONE AR_LISTEN AR_STATUS
 }
 
@@ -61,10 +81,14 @@ UE_ENGINE="$UE_ENGINE"            # kaynaktan derlenmiş Unreal Engine klasörü
 UE_PROJECT="$UE_PROJECT"          # .uproject tam yolu
 UE_MAP=""                          # boş: projede en son kaydedilen .umap (örn. /Game/Maps/Test)
 UE_ENV=""                          # editöre ek ortam (örn. SDL_VIDEODRIVER=x11)
-AR_DRONE="$AR_DRONE"              # GERÇEK drone (kablolu), host:port
-AR_LISTEN="$AR_LISTEN"            # proxy dinleme (RALPH'ın sandığı drone adresi: AP'deki 10.0.2.100:80)
+DRONE_LINK="$DRONE_LINK"          # wifi: PC drone'un Wi-Fi'ına bağlanır (SSID seçilir) | eth: drone kablolu (192.168.2.10)
+DRONE_SSID="$DRONE_SSID"          # boş: taranıp seçilir (seçim buraya kaydedilir); değiştirmek: scripts/ar.sh drone
+DRONE_PASS=""                      # boş: önce varsayılan (AP ile aynı), olmazsa sorulur; NetworkManager profili saklar
+DRONE_ADDR=""                      # boş: drone adresi Wi-Fi ağ geçidinden bulunur (host:port ile zorlanabilir)
+AP_ADDR=""                         # boş: drone ağıyla çakışmayan otomatik seçilir (10.0.2.100/24 ya da 192.168.77.1/24...)
+AR_LISTEN="$AR_LISTEN"            # proxy dinleme (RALPH'ın drone sandığı adres: AP'nin ağ geçidi, port 80)
 RENDER_PORT=$RENDER_PORT
-WITH_AP=$WITH_AP                  # 1: sahte drone AP'sini aç (wifi internet gider)
+WITH_AP=$WITH_AP                  # 1: sahte drone AP'sini aç (eth modunda wifi internet gider; wifi modunda aynı kartta, aynı kanalda)
 WITH_UNREAL=$WITH_UNREAL          # 0: Unreal'sız, sahte kutu renderer
 RUN_PROBE=$RUN_PROBE              # 1: Unreal açılınca render_probe ile doğrula
 GATE_ARGS=""                       # ar-probe pair'e ek bayraklar, örn: -H x-fm-session=... -H mvc-caller=...
@@ -324,19 +348,173 @@ start_unreal() {
 }
 
 # ---------------------------------------------------------------------------------------------------- 6) AP
-ap_running() { [[ -f /run/ar-proxy/hostapd.pid ]] && kill -0 "$(cat /run/ar-proxy/hostapd.pid 2>/dev/null)" 2>/dev/null; }
+ap_running() { local d=${AR_AP_RUN_DIR:-/run/ar-proxy}; [[ -f $d/hostapd.pid ]] && kill -0 "$(cat "$d/hostapd.pid" 2>/dev/null)" 2>/dev/null; }
+
+# --- drone Wi-Fi (DRONE_LINK=wifi): PC drone'un hotspot'una bağlanır; AP aynı karttan, aynı kanalda yayınlanır ---------------------
+sta_if() {
+	[[ -n $STA_IF ]] && { echo "$STA_IF"; return 0; }
+	nmcli -t -f DEVICE,TYPE dev 2>/dev/null | awk -F: -v ap="$AP_IF" '$2=="wifi" && $1!=ap {print $1; exit}'
+}
+
+save_conf() { # KEY VAL: ayar dosyasında güncelle ya da ekle
+	local k=$1 v=$2
+	[[ -f $ENV_FILE ]] || return 0
+	if grep -q "^$k=" "$ENV_FILE"; then sed -i "s|^$k=.*|$k=\"$v\"|" "$ENV_FILE"; else echo "$k=\"$v\"" >>"$ENV_FILE"; fi
+}
+
+scan_drones() { # SSID<TAB>SİNYAL<TAB>KANAL; sinyale göre azalan, tekrarsız, kendi AP'miz hariç
+	nmcli -t -f SSID,SIGNAL,CHAN dev wifi list ifname "$1" --rescan yes 2>/dev/null |
+		awk -F: -v pat="$DRONE_SSID_PATTERN" -v self="$AP_SSID" 'index($1, pat)==1 && $1!=self {print $1 "\t" $2 "\t" $3}' |
+		sort -t$'\t' -k2,2nr | awk -F'\t' '!seen[$1]++'
+}
+
+choose_ssid() { # stdout: seçilen SSID (menü stderr'e)
+	local names=() labels=() ssid sig chan
+	while IFS=$'\t' read -r ssid sig chan; do
+		names+=("$ssid")
+		labels+=("$ssid  (sinyal $sig, kanal $chan)")
+	done < <(scan_drones "$1")
+	((${#names[@]})) || { warn "'$DRONE_SSID_PATTERN*' drone ağı bulunamadı (drone açık ve yakın mı?)"; return 1; }
+	if ((${#names[@]} == 1)); then echo "${names[0]}"; return 0; fi
+	if [[ ! -t 0 || ! -t 2 ]]; then
+		warn "birden çok drone ağı var (${names[*]}); DRONE_SSID=... ya da --drone SSID ver"
+		return 1
+	fi
+	local label
+	PS3="Drone seç (numara): "
+	select label in "${labels[@]}"; do
+		[[ -n $label ]] && { echo "${names[REPLY - 1]}"; return 0; }
+	done
+	return 1
+}
+
+ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(((a << 24) | (b << 16) | (c << 8) | d)); }
+cidr_overlap() { # a.b.c.d/n a.b.c.d/m -> 0 çakışıyor
+	local ia=${1%/*} la=${1#*/} ib=${2%/*} lb=${2#*/} l mask
+	l=$((la < lb ? la : lb))
+	mask=$(((0xFFFFFFFF << (32 - l)) & 0xFFFFFFFF))
+	(($(($(ip2int "$ia") & mask)) == $(($(ip2int "$ib") & mask))))
+}
+
+choose_ap_addr() { # drone ağıyla çakışmayan AP adresi (RALPH drone'u ağ geçidinden bulur; adres serbest)
+	if [[ -n $AP_ADDR ]]; then
+		[[ -n ${STA_CIDR:-} ]] && cidr_overlap "$AP_ADDR" "$STA_CIDR" && warn "AP_ADDR ($AP_ADDR) drone ağıyla ($STA_CIDR) çakışıyor"
+		echo "$AP_ADDR"
+		return 0
+	fi
+	local c
+	for c in 10.0.2.100/24 192.168.77.1/24 172.30.77.1/24 10.77.77.1/24; do
+		[[ -n ${STA_CIDR:-} ]] && cidr_overlap "$c" "$STA_CIDR" && continue
+		echo "$c"
+		return 0
+	done
+	die "çakışmasız AP adresi bulunamadı; AP_ADDR ver"
+}
+
+connect_drone() {
+	step "6/9 drone Wi-Fi"
+	command -v nmcli >/dev/null || die "nmcli yok (NetworkManager gerekli)"
+	local sta ssid prof prev addr gw i pass
+	sta=$(sta_if)
+	[[ -n $sta ]] || die "Wi-Fi arayüzü bulunamadı (STA_IF ver)"
+	[[ -n ${WARN_LEGACY_DRONE:-} ]] && warn "ayar dosyasındaki AR_DRONE=$WARN_LEGACY_DRONE (kablolu) Wi-Fi modunda yok sayıldı; drone adresi Wi-Fi'dan bulunacak"
+	ssid=$DRONE_SSID
+	if [[ -z $ssid || ${CHOOSE_DRONE:-0} == 1 ]]; then
+		say "drone ağları taranıyor ($DRONE_SSID_PATTERN*)..."
+		ssid=$(choose_ssid "$sta") || die "drone ağı seçilemedi"
+		PERSIST_DRONE=1
+	fi
+	prof="ar-drone-$ssid"
+	prev=$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: -v d="$sta" '$2==d {print $1; exit}')
+	[[ -n $prev && $prev != ar-drone-* ]] && echo "$prev" >"$RUN/prev-wifi"
+	if ! nmcli -t -f NAME con show 2>/dev/null | grep -qx "$prof"; then
+		pass=${DRONE_PASS:-${AP_PASS:-Dyn@m1c5}}
+		nmcli con add type wifi ifname "$sta" con-name "$prof" ssid "$ssid" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$pass" \
+			ipv4.never-default yes ipv6.method ignore connection.autoconnect no 802-11-wireless.powersave 2 >/dev/null ||
+			die "NetworkManager profili oluşturulamadı"
+	fi
+	say "'$ssid' ağına bağlanılıyor ($sta)"
+	if ! nmcli -w 30 con up id "$prof" ifname "$sta" >/dev/null 2>&1; then
+		[[ -t 0 && -t 2 ]] || die "'$ssid' bağlantısı kurulamadı (parola? DRONE_PASS ver)"
+		read -rsp "'$ssid' Wi-Fi parolası: " pass
+		echo
+		nmcli con modify "$prof" wifi-sec.psk "$pass" || die "parola yazılamadı"
+		nmcli -w 30 con up id "$prof" ifname "$sta" >/dev/null 2>&1 || die "'$ssid' bağlantısı kurulamadı (parola yanlış ya da drone menzil dışı)"
+	fi
+	for ((i = 0; i < 30; i++)); do
+		addr=$(nmcli -g IP4.ADDRESS dev show "$sta" 2>/dev/null | head -1)
+		[[ -n $addr ]] && break
+		sleep 1
+	done
+	[[ -n $addr ]] || die "'$ssid' bağlandı ama IP alınamadı (drone DHCP vermiyor mu?)"
+	gw=$(nmcli -g IP4.GATEWAY dev show "$sta" 2>/dev/null | head -1)
+	if [[ -z ${AR_DRONE:-} ]]; then
+		[[ -n $gw ]] || die "drone adresi (ağ geçidi) bulunamadı; DRONE_ADDR=ip:port ver"
+		AR_DRONE=$gw:$DRONE_PORT
+	fi
+	[[ ${PERSIST_DRONE:-0} == 1 ]] && save_conf DRONE_SSID "$ssid" # yalnızca bağlantı başarılı olunca (menü ya da --drone seçimi)
+	local ch freq
+	read -r ch freq < <(iw dev "$sta" info 2>/dev/null | sed -n 's/.*channel \([0-9]*\) (\([0-9]*\) MHz).*/\1 \2/p')
+	STA_IF=$sta STA_CIDR=$addr STA_CHANNEL=${ch:-} STA_FREQ=${freq:-}
+	{
+		echo "AR_DRONE='$AR_DRONE'"
+		echo "STA_IF='$STA_IF' STA_CIDR='$STA_CIDR' STA_CHANNEL='${STA_CHANNEL}' STA_FREQ='${STA_FREQ}'"
+		echo "DRONE_PROFILE='$prof'"
+	} >"$RUN/net.env"
+	export AR_DRONE
+	ok "drone Wi-Fi: $ssid  adres $addr  drone $AR_DRONE  kanal ${STA_CHANNEL:-?} (${STA_FREQ:-?} MHz)"
+	if ! ip -4 route show default 2>/dev/null | grep -v " dev $sta" | grep -q .; then
+		warn "başka bir internet yolu yok (Ethernet bağlı değil mi?): bu Wi-Fi drone'a ait, internet bu sırada yok"
+	fi
+}
+
+restore_wifi() { # wifi modunda: drone profilini bırak, önceki internet Wi-Fi'ına dön
+	[[ -f $RUN/net.env ]] || return 0
+	# shellcheck disable=SC1091
+	source "$RUN/net.env"
+	command -v nmcli >/dev/null || return 0
+	[[ -n ${DRONE_PROFILE:-} ]] && nmcli con down id "$DRONE_PROFILE" >/dev/null 2>&1
+	if [[ -f $RUN/prev-wifi ]]; then
+		local prev
+		prev=$(cat "$RUN/prev-wifi")
+		nmcli -w 20 con up id "$prev" >/dev/null 2>&1 && ok "önceki Wi-Fi geri bağlandı: $prev" || warn "'$prev' otomatik bağlanamadı (NetworkManager deneyecek)"
+		rm -f "$RUN/prev-wifi"
+	fi
+	rm -f "$RUN/net.env"
+}
+
+load_net_state() { # connect_drone başka bir çalıştırmada yapıldıysa STA bilgisini oku (AR_DRONE'u ezmeden)
+	[[ -z ${STA_CIDR:-} && -f $RUN/net.env ]] || return 0
+	local keep=$AR_DRONE
+	# shellcheck disable=SC1091
+	source "$RUN/net.env"
+	[[ -n $keep ]] && AR_DRONE=$keep
+	return 0
+}
 
 start_ap() {
-	step "6/9 sahte drone AP'si"
+	step "6b/9 sahte drone AP'si"
+	load_net_state
 	if ap_running; then
 		ok "AP zaten açık"
+	elif [[ $DRONE_LINK == wifi ]]; then
+		local addr base hw=g
+		addr=$(choose_ap_addr)
+		base=${addr%.*}
+		[[ ${STA_FREQ:-0} -ge 4900 ]] && hw=a
+		[[ ${STA_FREQ:-0} -ge 5170 && ${STA_FREQ:-0} -le 5330 ]] && warn "drone 5 GHz kanal ${STA_CHANNEL} üzerinde: TR'de 5 GHz 36-64'te AP yasak (NO-IR), AP açılmayabilir; ikinci Wi-Fi adaptörü gerekebilir"
+		say "AP aynı karttan, drone ile aynı kanalda (${STA_CHANNEL:-?}) açılıyor: SSID=$AP_SSID adres=$addr"
+		need_sudo
+		env SKIP_STA_RELEASE=1 STA_IF="$STA_IF" AP_IF="$AP_IF" SSID="$AP_SSID" ${AP_PASS:+PASS="$AP_PASS"} \
+			${STA_CHANNEL:+CHANNEL="$STA_CHANNEL"} HW_MODE="$hw" AP_ADDR="$addr" DHCP_RANGE="${base}.101,${base}.150,12h" \
+			"$AP_UP" || die "AP açılamadı (kart aynı anda STA+AP desteklemiyor olabilir: iw list | grep -A8 'valid interface combinations')"
 	else
 		warn "AP açılıyor: wifi internet bırakılır (kart tek kanal). Kablolu internetin varsa etkilenmez. Geri almak: scripts/ar.sh down"
 		need_sudo
-		"$ROOT/scripts/ap-up.sh" || die "AP açılamadı (scripts/ap-up.sh çıktısına bak)"
+		"$AP_UP" || die "AP açılamadı (scripts/ap-up.sh çıktısına bak)"
 	fi
 	local dh=${AR_DRONE%:*}
-	if ping -c1 -W2 "$dh" >/dev/null 2>&1; then ok "drone erişilebilir: $dh"; else warn "drone ($dh) ping'e yanıt vermiyor: kablo/IP kontrol et (AR_DRONE). Proxy yine de başlatılıyor."; fi
+	if ping -c1 -W2 "$dh" >/dev/null 2>&1; then ok "drone erişilebilir: $dh"; else warn "drone ($dh) ping'e yanıt vermiyor: bağlantı/IP kontrol et. Proxy yine de başlatılıyor."; fi
 }
 
 # ---------------------------------------------------------------------------------------------------- 7-8) worker + proxy
@@ -367,8 +545,9 @@ start_worker() {
 
 start_proxy() {
 	step "8/9 proxy"
+	[[ -n $AR_DRONE ]] || die "drone adresi yok (AR_DRONE/DRONE_ADDR ya da Wi-Fi bağlantısı)"
 	pick_scene
-	start_win proxy "AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" AR_TELEMETRY=\"${AR_TELEMETRY:-0}\" AR_PROBE_HEADERS=\"${AR_PROBE_HEADERS:-}\" ./ar-proxy"
+	start_win proxy "AR_DRONE=\"$AR_DRONE\" AR_LISTEN=\"$AR_LISTEN\" AR_STATUS=\"$AR_STATUS\" AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" AR_TELEMETRY=\"${AR_TELEMETRY:-0}\" AR_PROBE_HEADERS=\"${AR_PROBE_HEADERS:-}\" ./ar-proxy"
 	if wait_port "${AR_STATUS%:*}" "${AR_STATUS##*:}" 20; then
 		ok "proxy ayakta: dinleme $AR_LISTEN -> drone $AR_DRONE (sahne: $SCENE)"
 	else
@@ -389,7 +568,12 @@ cmd_status() {
 		if wait_port "$1" "$2" 1; then echo "  ${G}açık${N}  $3 ($1:$2)"; else echo "  ${R}kapalı${N} $3 ($1:$2)"; fi
 	done
 	[[ -S $WORKER_SOCK ]] && echo "  ${G}açık${N}  worker ($WORKER_SOCK)" || echo "  ${R}kapalı${N} worker ($WORKER_SOCK)"
-	ap_running && echo "  ${G}açık${N}  sahte drone AP" || echo "  ${Y}kapalı${N} sahte drone AP"
+	ap_running && echo "  ${G}açık${N}  sahte drone AP ($AP_SSID)" || echo "  ${Y}kapalı${N} sahte drone AP"
+	if [[ $DRONE_LINK == wifi ]] && command -v nmcli >/dev/null; then
+		local sta
+		sta=$(sta_if)
+		echo "${B}drone Wi-Fi ($sta):${N} $(nmcli -g GENERAL.CONNECTION dev show "$sta" 2>/dev/null | head -1)  adres $(nmcli -g IP4.ADDRESS dev show "$sta" 2>/dev/null | head -1)  drone ${AR_DRONE:-?}"
+	fi
 	if command -v jq >/dev/null && s=$(curl -s --max-time 2 "http://$AR_STATUS/status"); then
 		echo "${B}proxy /status:${N}"
 		echo "$s" | jq -r '"  oturum  ws=\(.ws_sessions) drone_video=\(.drone_streaming_sessions)  AU=\(.video_aus) SEI=\(.video_aus_with_sei)",
@@ -406,8 +590,9 @@ cmd_down() {
 	rm -f "$WORKER_SOCK"
 	if ap_running; then
 		need_sudo
-		"$ROOT/scripts/ap-down.sh" && ok "AP kapandı, wifi geri alınıyor"
+		if [[ $DRONE_LINK == wifi ]]; then NO_RESTORE_STA=1 "$AP_DOWN" --quiet && ok "AP kapandı"; else "$AP_DOWN" && ok "AP kapandı, wifi geri alınıyor"; fi
 	fi
+	[[ $DRONE_LINK == wifi ]] && restore_wifi
 	ok "tamam"
 }
 
@@ -430,6 +615,16 @@ cmd_gate() { # eşli gecikme ölçümü: doğrudan drone vs proxy
 	./ar-probe pair -direct "ws://$AR_DRONE/ws/ext" -proxy "ws://127.0.0.1:$pport/ws/ext" -dur 60s -out "$RUN/gate.json" $GATE_ARGS
 }
 
+cmd_drone() { # drone ağını tara, seç ve ayar dosyasına kaydet (bağlanmaz)
+	command -v nmcli >/dev/null || die "nmcli yok"
+	local sta ssid
+	sta=$(sta_if)
+	[[ -n $sta ]] || die "Wi-Fi arayüzü bulunamadı"
+	ssid=$(choose_ssid "$sta") || die "drone ağı seçilemedi"
+	save_conf DRONE_SSID "$ssid"
+	ok "seçildi ve kaydedildi: $ssid (bağlanmak için: scripts/ar.sh up)"
+}
+
 cmd_setup() {
 	ensure_packages
 	build_go
@@ -446,11 +641,16 @@ cmd_up() {
 		--no-unreal) WITH_UNREAL=0 ;;
 		--no-probe) RUN_PROBE=0 ;;
 		--rebuild-unreal) REBUILD_UNREAL=1 ;;
-		*) die "bilinmeyen seçenek: $a" ;;
+		--no-wifi) NO_WIFI=1 ;;
+		--choose-drone) CHOOSE_DRONE=1 ;;
+		--drone) shift_next=1 ;;
+		--drone=*) DRONE_SSID=${a#--drone=} PERSIST_DRONE=1 ;;
+		*) if [[ ${shift_next:-0} == 1 ]]; then DRONE_SSID=$a PERSIST_DRONE=1 shift_next=0; else die "bilinmeyen seçenek: $a"; fi ;;
 		esac
 	done
 	cmd_setup
 	[[ $WITH_UNREAL == 1 ]] && start_unreal
+	[[ $DRONE_LINK == wifi && ${NO_WIFI:-0} != 1 ]] && connect_drone
 	[[ $WITH_AP == 1 ]] && start_ap
 	start_worker
 	start_proxy
@@ -470,12 +670,13 @@ main() {
 	case $cmd in
 	up) cmd_up "$@" ;;
 	setup) cmd_setup ;;
+	drone) cmd_drone ;;
 	status) cmd_status ;;
 	down) cmd_down ;;
 	logs) cmd_logs "$@" ;;
 	probe) cmd_probe ;;
 	gate) cmd_gate ;;
-	*) die "bilinmeyen komut: $cmd (up|setup|status|down|logs|probe|gate)" ;;
+	*) die "bilinmeyen komut: $cmd (up|setup|drone|status|down|logs|probe|gate)" ;;
 	esac
 }
 main "$@"

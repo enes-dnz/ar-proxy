@@ -10,6 +10,7 @@
 #   AP_IF=ap0  STA_IF=wlan0  SSID=MVCSKYLITE-AR  PASS=Dyn@m1c5  HW_MODE=g  CHANNEL=6  COUNTRY=TR
 #   AP_ADDR=10.0.2.100/24  DHCP_RANGE=10.0.2.101,10.0.2.150,12h  SKIP_STA_RELEASE=1
 #
+# SKIP_STA_RELEASE=1 ile STA_IF açık kalır (ör. drone'un Wi-Fi'ına bağlı); CHANNEL verilmezse STA'nın kanalı kullanılır.
 # Not: kart "managed + AP" için tek kanala izin veriyor ve TR'de 5 GHz 36-64 kanallarında AP yasak
 # (NO-IR). Bu yüzden STA_IF (internet wifi'ı) AP açılırken bırakılır; varsayılan 2.4 GHz kanal 6.
 set -euo pipefail
@@ -19,6 +20,7 @@ STA_IF=${STA_IF:-wlan0}
 SSID=${SSID:-MVCSKYLITE-AR}
 PASS=${PASS:-Dyn@m1c5}
 HW_MODE=${HW_MODE:-g}
+CHANNEL_GIVEN=${CHANNEL:+1}
 CHANNEL=${CHANNEL:-6}
 COUNTRY=${COUNTRY:-TR}
 AP_ADDR=${AP_ADDR:-10.0.2.100/24}
@@ -34,6 +36,17 @@ for c in hostapd dnsmasq ip iw; do
 	command -v "$c" >/dev/null || { echo "eksik: $c (pacman -S hostapd dnsmasq iw)"; exit 1; }
 done
 [[ ${#PASS} -ge 8 ]] || { echo "PASS en az 8 karakter olmalı"; exit 1; }
+
+# STA (ör. drone'un Wi-Fi'ı) açık kalıyorsa AP aynı kanalda olmak zorunda (kart: managed+AP için #channels <= 1).
+if [[ -n ${SKIP_STA_RELEASE:-} && -z $CHANNEL_GIVEN ]]; then
+	read -r sta_ch sta_mhz < <(iw dev "$STA_IF" info 2>/dev/null | sed -n 's/.*channel \([0-9]*\) (\([0-9]*\) MHz).*/\1 \2/p')
+	if [[ -n ${sta_ch:-} ]]; then
+		CHANNEL=$sta_ch
+		HW_MODE=g
+		((sta_mhz >= 4900)) && HW_MODE=a
+		echo "[ap-up] $STA_IF kanal $CHANNEL ($sta_mhz MHz) üzerinde: AP aynı kanala alındı"
+	fi
+fi
 
 mkdir -p "$RUN_DIR"
 if [[ -f $RUN_DIR/hostapd.pid ]] && kill -0 "$(cat "$RUN_DIR/hostapd.pid")" 2>/dev/null; then

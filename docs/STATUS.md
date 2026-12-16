@@ -55,6 +55,11 @@ yani drone ayağı yeniden kuruldu. Koddaki sabit `42e01f` fmtp'si (RALPH offer'
 Unreal'ı başlatıp `render_probe` ile doğrular, sahte drone AP'sini açar, worker ve proxy'yi tmux'ta başlatır. `scripts/test-ar.sh` akışı sahte Unreal ile sınar (13 kontrol).
 Gerçek pacman/hostapd/Unreal derlemesi/Wi-Fi bu betikle burada denenemedi; mantık stub'larla sınandı.
 
+## Ağ topolojisi: drone Wi-Fi'dan (2026-12-16)
+`scripts/ar.sh`: drone hotspot'unu tarar ve seçtirir (`MVCSKYLITE-*`), NM profiliyle bağlanır, drone adresini ağ geçidinden bulur, sahte AP'yi AYNI kartta
+drone'un kanalında açar (AP alt ağı çakışmasızsa 10.0.2.100/24, değilse 192.168.77.1/24 vb.), `down` önceki internet Wi-Fi'ını geri bağlar. Kablolu mod: `DRONE_LINK=eth`.
+Sahte nmcli/iw/ap-up ile 35 kontrol geçti. **Gerçek Wi-Fi ile denenmedi:** aynı kartta STA+AP, kanal paylaşımının gecikmeye etkisi, drone hotspot parolası varsayımı.
+
 ## Dünyaya çapalama (marker görünmese de araç sabit): `docs/ANCHOR.md`
 Aşama 1 hazır: `AR_TELEMETRY=1` ile kare başına drone durumu (`GetSyncData`: quaternion, EKF konumu, gimbal, reset sayaçları) kayda yazılır.
 Sıradaki: çevrimdışı montaj kestirimi + odometri kalite raporu, sonra worker'da canlı kaynaştırma. SLAM şimdilik gerekmiyor (gerekçe ANCHOR.md'de).
