@@ -62,7 +62,8 @@ Sahte nmcli/iw/ap-up ile 35 kontrol geçti. **Gerçek Wi-Fi ile denenmedi:** ayn
 
 ## Dünyaya çapalama (marker görünmese de araç sabit): `docs/ANCHOR.md`
 Aşama 1 hazır: `AR_TELEMETRY=1` ile kare başına drone durumu (`GetSyncData`: quaternion, EKF konumu, gimbal, reset sayaçları) kayda yazılır.
-Sıradaki: çevrimdışı montaj kestirimi + odometri kalite raporu, sonra worker'da canlı kaynaştırma. SLAM şimdilik gerekmiyor (gerekçe ANCHOR.md'de).
+Aşama 2 hazır (sentetikte doğrulandı, gerçek veriyle denenmedi): `tools/arworker/anchor_calib.py` kayıttan montaj + odometri kalite raporu ve KARAR üretir.
+Sıradaki: gerçek kayıtla rapor, sonra worker'da canlı kaynaştırma. SLAM şimdilik gerekmiyor (gerekçe ANCHOR.md'de).
 
 ## Kalan işler (proxy kapsamı)
 **Kod**

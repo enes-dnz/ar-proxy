@@ -36,6 +36,16 @@ AR_TELEMETRY=1 scripts/ar.sh up        # RALPH bağlı olsun (video akarken kay�
 3. Mümkünse bir kısa uçuş (marker görünür bölgede başla, sonra bakışı markerlardan çevir, geri dön).
 4. `scripts/ar.sh down`. Kayıt: `rec/<zaman>/` (`video.h264`, `events.jsonl`). Kontrol: `grep -c '"telemetry"' rec/*/events.jsonl` ve `jq .telemetry <(curl -s 127.0.0.1:9090/status)`.
 
-## Aşama 2 ve 3 (sıradaki)
-2. Çevrimdışı araç: kayıttan marker pozu (`tools/p0/pose_eval.py`) + telemetri → montaj kestirimi, odometri kalitesi raporu, "çapa işe yarar mı" kararı.
+## Aşama 2: çevrimdışı montaj + odometri kalite raporu (hazır, sentetikte doğrulandı)
+```
+source .venv/bin/activate && cd tools/arworker
+python3 anchor_calib.py --rec ../../rec/<zaman> --scene ../../scene.json --out mount.json
+```
+Kayıttaki `video.h264`'den kare ve SEI damgası okunur, marker pozu (AprilTag PnP) hesaplanır, `events.jsonl` telemetrisiyle `ts_mono_ns` ile eşlenir (pose_skew açısal hız/hız ile
+kareye taşınır), gimbal işaret/sıra kuralı (16 aday) veriden seçilir, montaj (kamera-gimbal dönüşü + iki kaldıraç kolu) ve çapa (psi + öteleme; EKF reset başına bir çapa) sağlam
+(Huber) Levenberg-Marquardt ile kestirilir. Sonra **"marker yok" benzetimi**: her pencerenin ilk 3 sn'sinde çapa kestirilir, sonrası yalnızca odometriyle tahmin edilir, 2/5/10/20 sn
+sonra dönüş/konum hatası ve araç kayması (px, 5 m'de) raporlanır. KARAR: `KULLANILABİLİR | SINIRLI | ZAYIF | YETERSİZ_VERİ`.
+`YETERSİZ_VERİ` = drone'u her eksende ±20° çevirmediğin kayıt (montaj belirsiz). Model, çözücü ve simülatör: `anchor.py`, `anchor_sim.py`, testler `test_anchor.py`
+(bilinen montaj/çapa/kayma/reset/gimbal kuralı/aykırı değer ve sentetik kayıt klasörü). Bu aşama gerçek veriyle HİÇ çalışmadı.
+
 3. Canlı kaynaştırma (worker): telemetriyi AU_IN ile ilet, çapa kestirici + kısa süreli marker düzeltmesi, EKF reset yönetimi; sentetik drone simülasyonuyla test.
