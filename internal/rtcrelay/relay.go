@@ -60,6 +60,9 @@ type Relay struct {
 	DialWorker func(arworker.Handlers) (*arworker.Client, error)
 	// OnProcessed: worker çıkışı (SEI geri yazılmış AU) + kare poz bilgisi + giriş damgası. Kayıt içindir; yavaş olmamalı.
 	OnProcessed func(o arworker.AUOut, au []byte, in sei.Stamp)
+	// Telemetry (opsiyonel): doluysa her AU için kareye eşlenmiş drone durumu alınıp worker'a iletilir (dünyaya çapalama, docs/ANCHOR.md).
+	// *dronepose.Client bunu sağlar. Alınamazsa AU telemetrisiz gider.
+	Telemetry TelemetrySource
 	// ProcStats (opsiyonel): worker hattı sayaçları (/status).
 	ProcStats *ProcStats
 

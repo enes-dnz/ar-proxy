@@ -48,4 +48,14 @@ sonra dönüş/konum hatası ve araç kayması (px, 5 m'de) raporlanır. KARAR: 
 `YETERSİZ_VERİ` = drone'u her eksende ±20° çevirmediğin kayıt (montaj belirsiz). Model, çözücü ve simülatör: `anchor.py`, `anchor_sim.py`, testler `test_anchor.py`
 (bilinen montaj/çapa/kayma/reset/gimbal kuralı/aykırı değer ve sentetik kayıt klasörü). Bu aşama gerçek veriyle HİÇ çalışmadı.
 
-3. Canlı kaynaştırma (worker): telemetriyi AU_IN ile ilet, çapa kestirici + kısa süreli marker düzeltmesi, EKF reset yönetimi; sentetik drone simülasyonuyla test.
+## Aşama 3: canlı çapa (hazır, bayrağın arkasında, sentetikte doğrulandı)
+`AR_ANCHOR=1 scripts/ar.sh up` (proxy ve worker ikisinde de): proxy her AU için SEI damgasıyla `GetSyncData` çağırıp drone durumunu `AU_IN`'e ekler (`FlagTelemetry`;
+alınamazsa 15 ms sonra AU telemetrisiz gider, video durmaz). Worker'da `anchor_live.py`: marker iyiyken (≥2 tag, reproj ≤ 3 px) çapayı (psi + öteleme) kilitler (8 örnek)
+ve τ=1,5 sn ile yavaş düzeltir; kilitliyken kamera pozu = çapa × odometri (duruş, EKF konumu, gimbal, montaj), yani marker yokken de araç sabit kalır. EKF reset olunca çapa
+geçersiz olur (poz üretilmez, görsel filtreye düşülür), markerlar dönünce 4 örnekle yeniden kilitlenir. Çıktı meta'sında `anchor` durumu: `locking | anchored_vis |
+anchored_odo | reset | no_tel | lost`. Montaj: `AR_MOUNT_FILE` (varsayılan repo kökünde `mount.json`, `anchor_calib.py --out mount.json`); yoksa NOMİNAL montaj + uyarı.
+Telemetri/çapa yoksa davranış öncekiyle aynı (yalnızca görsel poz). Testler: `test_live_anchor.py` (sentetik drone: 20 sn marker yok -> dönüş < 1°, konum < 6 cm; reset, aykırı marker,
+telemetri kaybı), `test_worker_anchor.py` (gerçek H.264 + AU_IN telemetri, marker kararınca poz sürer; çapa kapalıyken kaybolur), Go: `TestTelemetryReachesWorkerPerFrame`.
+**Gerçek drone ile hiç denenmedi:** gerçek EKF konum kalitesi, gimbal açı birimi/işareti, `valid` davranışı ve kayma ancak kayıtla görülür (aşama 2 raporu).
+
+(Eski plan notu) Canlı kaynaştırma (worker): telemetriyi AU_IN ile ilet, çapa kestirici + kısa süreli marker düzeltmesi, EKF reset yönetimi; sentetik drone simülasyonuyla test.

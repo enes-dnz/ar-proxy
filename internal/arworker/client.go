@@ -120,6 +120,11 @@ func (s *sliceWriter) Write(p []byte) (int, error) { s.b = append(s.b, p...); re
 // Submit bir access unit'i worker'a kuyruklar. ASLA bloklanmaz: kuyruk doluysa false döner
 // (çağıran bunu referans kaybı sayıp IDR bekler).
 func (c *Client) Submit(id, rtpTS uint32, key, discont bool, au []byte) bool {
+	return c.SubmitTel(id, rtpTS, key, discont, au, nil)
+}
+
+// SubmitTel Submit + o kareye eşlenmiş drone durumu JSON'u (worker'da dünyaya çapalama için; nil olabilir).
+func (c *Client) SubmitTel(id, rtpTS uint32, key, discont bool, au, tel []byte) bool {
 	if !c.active.Load() {
 		return false
 	}
@@ -134,7 +139,7 @@ func (c *Client) Submit(id, rtpTS uint32, key, discont bool, au []byte) bool {
 	if discont {
 		fl |= FlagDiscont
 	}
-	f := frame(TypeAUIn, EncodeAUIn(AUIn{ID: id, RTPTS: rtpTS, Flags: fl, AU: au}))
+	f := frame(TypeAUIn, EncodeAUIn(AUIn{ID: id, RTPTS: rtpTS, Flags: fl, AU: au, Telemetry: tel}))
 	c.sent[id&255].Store(time.Now().UnixNano())
 	select {
 	case c.q <- f:

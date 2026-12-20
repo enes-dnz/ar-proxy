@@ -171,3 +171,23 @@ func TestSubmitNeverBlocks(t *testing.T) {
 		t.Fatalf("kuyruk sınırı çalışmıyor: kabul=%d dropped=%d", acc, c.Dropped.Load())
 	}
 }
+
+func TestAUInTelemetryRoundTrip(t *testing.T) {
+	tel := []byte(`{"pose":{"valid":true},"pose_skew_ns":5}`)
+	in := AUIn{ID: 3, RTPTS: 77, Flags: FlagKey, AU: []byte{0, 0, 0, 1, 0x65, 9}, Telemetry: tel}
+	got, err := DecodeAUIn(EncodeAUIn(in))
+	if err != nil || got.ID != 3 || got.Flags&FlagTelemetry == 0 || got.Flags&FlagKey == 0 || !bytes.Equal(got.Telemetry, tel) || !bytes.Equal(got.AU, in.AU) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	// telemetri yoksa eski biçim: bayrak yok, 9 baytlık başlık
+	plain := EncodeAUIn(AUIn{ID: 1, AU: []byte{1}})
+	g2, err := DecodeAUIn(plain)
+	if err != nil || g2.Flags&FlagTelemetry != 0 || g2.Telemetry != nil || len(plain) != 10 {
+		t.Fatalf("%+v %v len=%d", g2, err, len(plain))
+	}
+	// bozuk: bayrak var ama gövde kısa
+	bad := EncodeAUIn(in)
+	if _, err := DecodeAUIn(bad[:11+3]); err == nil {
+		t.Fatal("kısa telemetri kabul edildi")
+	}
+}

@@ -14,6 +14,7 @@ import (
 type FakeOptions struct {
 	Delay time.Duration // her AU için yapay işlem süresi
 	Log   func(format string, args ...any)
+	OnTel func(tel []byte) // AU_IN telemetri taşıyorsa çağrılır (testler)
 }
 
 // ServeFake l üzerinde bağlantıları kabul eder; her bağlantı bağımsız bir oturumdur. l kapanınca döner.
@@ -54,6 +55,9 @@ func serveFakeConn(c net.Conn, opt FakeOptions) {
 			a, err := DecodeAUIn(body)
 			if err != nil {
 				return
+			}
+			if a.Telemetry != nil && opt.OnTel != nil {
+				opt.OnTel(append([]byte(nil), a.Telemetry...))
 			}
 			if a.Flags&FlagDiscont != 0 {
 				waitKey = true

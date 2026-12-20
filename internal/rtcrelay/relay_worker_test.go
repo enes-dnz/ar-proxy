@@ -5,6 +5,7 @@ package rtcrelay_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 
 	"sky/tools/ar-proxy/internal/arworker"
 	"sky/tools/ar-proxy/internal/camws"
+	"sky/tools/ar-proxy/internal/dronepose"
 	"sky/tools/ar-proxy/internal/gate"
 	"sky/tools/ar-proxy/internal/rtcrelay"
 	"sky/tools/ar-proxy/internal/sei"
@@ -53,17 +55,24 @@ func (l *trackListener) kill() {
 }
 
 func startFakeWorker(t *testing.T) (*trackListener, func(arworker.Handlers) (*arworker.Client, error)) {
+	return startFakeWorkerOpt(t, arworker.FakeOptions{})
+}
+
+func startFakeWorkerOpt(t *testing.T, opt arworker.FakeOptions) (*trackListener, func(arworker.Handlers) (*arworker.Client, error)) {
 	l, err := net.Listen("unix", t.TempDir()+"/w.sock")
 	if err != nil {
 		t.Fatal(err)
 	}
 	tl := &trackListener{Listener: l}
 	t.Cleanup(tl.kill)
-	go arworker.ServeFake(tl, arworker.FakeOptions{})
+	go arworker.ServeFake(tl, opt)
 	return tl, func(h arworker.Handlers) (*arworker.Client, error) {
 		return arworker.Dial("unix", l.Addr().String(), arworker.Hello{}, h, time.Second)
 	}
 }
+
+// testTelemetry (opsiyonel): Relay.Telemetry kaynağı; yalnızca telemetri testleri ayarlar.
+var testTelemetry rtcrelay.TelemetrySource
 
 func newProxyWorker(t *testing.T, dial func(arworker.Handlers) (*arworker.Client, error), ps *rtcrelay.ProcStats, onProc func(arworker.AUOut, []byte, sei.Stamp)) *httptest.Server {
 	drone := fakeDrone(t, false, new(atomic.Int32))
@@ -75,6 +84,7 @@ func newProxyWorker(t *testing.T, dial func(arworker.Handlers) (*arworker.Client
 				t.Fatal(err)
 			}
 			h.DialWorker, h.ProcStats, h.OnProcessed = dial, ps, onProc
+			h.Telemetry = testTelemetry
 			return h
 		},
 	}
@@ -392,5 +402,70 @@ func TestLatencyGatePairedRealWorker(t *testing.T) {
 		v.Matched, v.AddedMs.P50, v.AddedMs.P95, v.Result, ps.TotalMs.Summary())
 	if v.Result == "FAIL" {
 		t.Fatalf("%+v", v)
+	}
+}
+
+type stubTel struct {
+	fail  atomic.Bool
+	calls atomic.Int32
+}
+
+func (s *stubTel) Get(ctx context.Context, ts int64) (dronepose.Sample, time.Duration, error) {
+	s.calls.Add(1)
+	if s.fail.Load() {
+		return dronepose.Sample{}, 0, errors.New("drone yanıt vermiyor")
+	}
+	return dronepose.Sample{Pose: dronepose.Pose{Valid: true, HasQuat: true, QW: 1, NedX: 1.5}, TsMonoNs: ts, PoseTsMonoNs: ts - 5_000_000, PoseSkewNs: 5_000_000}, time.Millisecond, nil
+}
+
+// Dünyaya çapalama hattı: her AU için kareye eşlenmiş drone durumu (SEI ts ile istenir) worker'a AU_IN içinde gider.
+func TestTelemetryReachesWorkerPerFrame(t *testing.T) {
+	var mu sync.Mutex
+	var tels []dronepose.Sample
+	_, dial := startFakeWorkerOpt(t, arworker.FakeOptions{OnTel: func(b []byte) {
+		var s dronepose.Sample
+		if err := json.Unmarshal(b, &s); err != nil {
+			t.Errorf("telemetri JSON: %v", err)
+			return
+		}
+		mu.Lock()
+		tels = append(tels, s)
+		mu.Unlock()
+	}})
+	src := &stubTel{}
+	testTelemetry = src
+	t.Cleanup(func() { testTelemetry = nil })
+	ps := rtcrelay.NewProcStats()
+	px := newProxyWorker(t, dial, ps, nil)
+	r := newRalph(t, px.URL)
+	r.expectFrames(8)
+	waitFor(t, "telemetrili AU'lar worker'a ulaştı", func() bool { mu.Lock(); defer mu.Unlock(); return len(tels) >= 8 })
+	mu.Lock()
+	defer mu.Unlock()
+	for _, s := range tels {
+		if !s.Pose.Valid || s.Pose.NedX != 1.5 || s.PoseSkewNs != 5_000_000 || s.TsMonoNs%1_000_000 != 12345 { // fakeDrone SEI: tsFor(seq) = seq*1e6 + 12345
+			t.Fatalf("telemetri kareye eşlenmemiş: %+v", s)
+		}
+	}
+	if ps.TelOK.Load() < 8 || src.calls.Load() < 8 {
+		t.Fatalf("sayaçlar: %+v calls=%d", ps.Snapshot(), src.calls.Load())
+	}
+}
+
+// Drone telemetri vermezse video durmaz: AU'lar telemetrisiz gider, sayaç artar.
+func TestTelemetryFailureDoesNotBlockVideo(t *testing.T) {
+	var withTel atomic.Int32
+	_, dial := startFakeWorkerOpt(t, arworker.FakeOptions{OnTel: func([]byte) { withTel.Add(1) }})
+	src := &stubTel{}
+	src.fail.Store(true)
+	testTelemetry = src
+	t.Cleanup(func() { testTelemetry = nil })
+	ps := rtcrelay.NewProcStats()
+	px := newProxyWorker(t, dial, ps, nil)
+	r := newRalph(t, px.URL)
+	r.expectFrames(8)
+	waitFor(t, "worker çıkışı", func() bool { return ps.Outputs.Load() >= 5 })
+	if ps.TelMiss.Load() == 0 || withTel.Load() != 0 || ps.TelOK.Load() != 0 {
+		t.Fatalf("sayaçlar: %+v withTel=%d", ps.Snapshot(), withTel.Load())
 	}
 }

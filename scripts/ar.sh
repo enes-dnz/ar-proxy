@@ -5,6 +5,7 @@
 #   scripts/ar.sh up [--no-ap] [--no-unreal] [--no-probe] [--rebuild-unreal] [--no-wifi] [--drone SSID] [--choose-drone]
 #   scripts/ar.sh setup           # yalnızca kurulum/derleme (internet gerekenler); hiçbir şey başlatmaz
 #   scripts/ar.sh drone           # drone Wi-Fi ağını tara/seç/kaydet
+#   AR_ANCHOR=1 scripts/ar.sh up  # dünyaya çapalama: marker görünmese de araç sabit (docs/ANCHOR.md; önce kayıt + anchor_calib.py ile montaj)
 #   scripts/ar.sh status | down | logs [unreal|worker|proxy] | probe | gate
 #
 # up sırası (internet gerektirenler EN BAŞTA: sahte AP açılınca wifi internet gider):
@@ -536,7 +537,7 @@ start_worker() {
 	step "7/9 worker"
 	local rend="box"
 	[[ $WITH_UNREAL == 1 ]] && rend="tcp:127.0.0.1:$RENDER_PORT"
-	start_win worker "source .venv/bin/activate && cd tools/arworker && AR_ENCODER=\${AR_ENCODER:-auto} python3 worker.py --listen \"$WORKER_SOCK\" --renderer \"$rend\""
+	start_win worker "source .venv/bin/activate && cd tools/arworker && AR_ENCODER=\${AR_ENCODER:-auto} AR_ANCHOR=\"${AR_ANCHOR:-0}\" ${AR_MOUNT_FILE:+AR_MOUNT_FILE=\"$AR_MOUNT_FILE\"} python3 worker.py --listen \"$WORKER_SOCK\" --renderer \"$rend\""
 	local i
 	for ((i = 0; i < 30; i++)); do [[ -S $WORKER_SOCK ]] && break; sleep 0.5; done
 	[[ -S $WORKER_SOCK ]] || { tail -n 15 "$RUN/worker.log" 2>/dev/null; die "worker soketi oluşmadı: $WORKER_SOCK"; }
@@ -547,7 +548,7 @@ start_proxy() {
 	step "8/9 proxy"
 	[[ -n $AR_DRONE ]] || die "drone adresi yok (AR_DRONE/DRONE_ADDR ya da Wi-Fi bağlantısı)"
 	pick_scene
-	start_win proxy "AR_DRONE=\"$AR_DRONE\" AR_LISTEN=\"$AR_LISTEN\" AR_STATUS=\"$AR_STATUS\" AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" AR_TELEMETRY=\"${AR_TELEMETRY:-0}\" AR_PROBE_HEADERS=\"${AR_PROBE_HEADERS:-}\" ./ar-proxy"
+	start_win proxy "AR_DRONE=\"$AR_DRONE\" AR_LISTEN=\"$AR_LISTEN\" AR_STATUS=\"$AR_STATUS\" AR_SCENE=\"$SCENE\" AR_WORKER=\"$WORKER_SOCK\" AR_REC_DIR=\"$ROOT/rec\" AR_TELEMETRY=\"${AR_TELEMETRY:-0}\" AR_ANCHOR=\"${AR_ANCHOR:-0}\" AR_PROBE_HEADERS=\"${AR_PROBE_HEADERS:-}\" ./ar-proxy"
 	if wait_port "${AR_STATUS%:*}" "${AR_STATUS##*:}" 20; then
 		ok "proxy ayakta: dinleme $AR_LISTEN -> drone $AR_DRONE (sahne: $SCENE)"
 	else

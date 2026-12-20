@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"sky/tools/ar-proxy/internal/arworker"
 	"sky/tools/ar-proxy/internal/camws"
 	"sky/tools/ar-proxy/internal/config"
+	"sky/tools/ar-proxy/internal/dronepose"
 	"sky/tools/ar-proxy/internal/recorder"
 	"sky/tools/ar-proxy/internal/rtcrelay"
 	"sky/tools/ar-proxy/internal/sei"
@@ -52,6 +54,17 @@ func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Se
 		host = cfg.Drone
 	}
 	dial := workerDialer(cfg)
+	var tsrc rtcrelay.TelemetrySource
+	if cfg.Anchor && dial != nil {
+		hdr := http.Header{}
+		for _, kv := range cfg.ProbeHeaders {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				hdr.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+			}
+		}
+		tsrc = dronepose.NewClient(cfg.Drone, hdr)
+		log.Printf("dünyaya çapalama AÇIK: her kare için drone durumu worker'a iletilir (worker'da AR_ANCHOR=1 de olmalı)")
+	}
 	return func(s *camws.Session) camws.Handler {
 		r, err := rtcrelay.New(s, host)
 		if err != nil {
@@ -76,7 +89,7 @@ func newCameraHandlers(cfg config.Config, rec *recorder.Recorder) func(*camws.Se
 		}
 		r.OnEvent = rec.Event
 		if dial != nil {
-			r.DialWorker, r.ProcStats = dial, procStats
+			r.DialWorker, r.ProcStats, r.Telemetry = dial, procStats, tsrc
 			r.OnProcessed = func(o arworker.AUOut, au []byte, in sei.Stamp) {
 				rec.VideoAR(au)
 				ev := map[string]any{"seq": in.Seq, "ts_mono_ns": in.TsMonoNs, "rtp_ts": o.RTPTS, "key": o.Key(), "pose": o.Pose}

@@ -31,9 +31,10 @@ const (
 )
 
 const (
-	FlagKey     byte = 1 << 0 // AU_IN: AU IDR içeriyor. AU_OUT: çıkış IDR.
-	FlagDiscont byte = 1 << 1 // AU_IN: öncesinde kayıp var, decoder'ı sıfırla ve IDR bekle.
-	FlagDropped byte = 1 << 2 // AU_OUT: bu id için çıkış yok (AU boş): decode/poz hatası veya IDR bekleniyor.
+	FlagKey       byte = 1 << 0 // AU_IN: AU IDR içeriyor. AU_OUT: çıkış IDR.
+	FlagDiscont   byte = 1 << 1 // AU_IN: öncesinde kayıp var, decoder'ı sıfırla ve IDR bekle.
+	FlagDropped   byte = 1 << 2 // AU_OUT: bu id için çıkış yok (AU boş): decode/poz hatası veya IDR bekleniyor.
+	FlagTelemetry byte = 1 << 3 // AU_IN: AU'dan önce u16 uzunluk + drone durumu JSON'u (dronepose.Sample) var.
 )
 
 // Hello oturumun başında Go -> worker gider.
@@ -56,24 +57,27 @@ type Ready struct {
 
 // Pose worker'ın kare başına bildirdiği filtrelenmiş kamera pozu (saha çerçevesi, NED).
 type Pose struct {
-	OK       bool       `json:"ok"`   // araç çizildi mi (poz geçerli/tutuluyor)
-	Held     bool       `json:"held"` // bu karede tespit yok, filtre son pozu tutuyor
-	Tags     int        `json:"tags"` // kullanılan tag sayısı
-	ReprojPx float64    `json:"reproj_px"`
-	Pos      [3]float64 `json:"pos"`  // kamera merkezi
-	Rvec     [3]float64 `json:"rvec"` // saha -> kamera Rodrigues
-	DecodeMs float64    `json:"decode_ms"`
-	PoseMs   float64    `json:"pose_ms"`
-	RenderMs float64    `json:"render_ms"`
-	EncodeMs float64    `json:"encode_ms"`
-	TotalMs  float64    `json:"total_ms"`
+	OK            bool       `json:"ok"`   // araç çizildi mi (poz geçerli/tutuluyor)
+	Held          bool       `json:"held"` // bu karede tespit yok, filtre son pozu tutuyor
+	Tags          int        `json:"tags"` // kullanılan tag sayısı
+	ReprojPx      float64    `json:"reproj_px"`
+	Anchor        string     `json:"anchor,omitempty"`           // çapa durumu: locking | anchored_vis | anchored_odo | reset | no_tel | lost
+	AnchorAgeVisS float64    `json:"anchor_age_vis_s,omitempty"` // son marker görüşünden beri saniye
+	Pos           [3]float64 `json:"pos"`                        // kamera merkezi
+	Rvec          [3]float64 `json:"rvec"`                       // saha -> kamera Rodrigues
+	DecodeMs      float64    `json:"decode_ms"`
+	PoseMs        float64    `json:"pose_ms"`
+	RenderMs      float64    `json:"render_ms"`
+	EncodeMs      float64    `json:"encode_ms"`
+	TotalMs       float64    `json:"total_ms"`
 }
 
 type AUIn struct {
-	ID    uint32
-	RTPTS uint32
-	Flags byte
-	AU    []byte
+	ID        uint32
+	RTPTS     uint32
+	Flags     byte
+	AU        []byte
+	Telemetry []byte // opsiyonel JSON; doluysa FlagTelemetry yazılır
 }
 
 type AUOut struct {
@@ -125,10 +129,15 @@ func ReadFrame(r *bufio.Reader) (byte, []byte, error) {
 var errShort = errors.New("arworker: kısa gövde")
 
 func EncodeAUIn(a AUIn) []byte {
-	b := make([]byte, 9, 9+len(a.AU))
+	b := make([]byte, 9, 11+len(a.Telemetry)+len(a.AU))
 	binary.BigEndian.PutUint32(b[0:], a.ID)
 	binary.BigEndian.PutUint32(b[4:], a.RTPTS)
-	b[8] = a.Flags
+	b[8] = a.Flags &^ FlagTelemetry
+	if n := len(a.Telemetry); n > 0 && n <= 0xFFFF {
+		b[8] |= FlagTelemetry
+		b = binary.BigEndian.AppendUint16(b, uint16(n))
+		b = append(b, a.Telemetry...)
+	}
 	return append(b, a.AU...)
 }
 
@@ -136,7 +145,18 @@ func DecodeAUIn(b []byte) (AUIn, error) {
 	if len(b) < 9 {
 		return AUIn{}, errShort
 	}
-	return AUIn{ID: binary.BigEndian.Uint32(b[0:]), RTPTS: binary.BigEndian.Uint32(b[4:]), Flags: b[8], AU: b[9:]}, nil
+	a := AUIn{ID: binary.BigEndian.Uint32(b[0:]), RTPTS: binary.BigEndian.Uint32(b[4:]), Flags: b[8], AU: b[9:]}
+	if a.Flags&FlagTelemetry != 0 {
+		if len(b) < 11 {
+			return AUIn{}, errShort
+		}
+		n := int(binary.BigEndian.Uint16(b[9:]))
+		if len(b) < 11+n {
+			return AUIn{}, errShort
+		}
+		a.Telemetry, a.AU = b[11:11+n], b[11+n:]
+	}
+	return a, nil
 }
 
 func EncodeAUOut(o AUOut) ([]byte, error) {

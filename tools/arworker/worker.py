@@ -30,6 +30,7 @@ import scenefile as sf  # noqa: E402
 from posefilter import PoseFilter  # noqa: E402
 from renderer import BoxRenderer  # noqa: E402
 from remote_renderer import RemoteRenderer  # noqa: E402
+from anchor_live import LiveAnchor  # noqa: E402
 
 # Köşe inceltme: "subpix" gerçek zamanlıdır (~3 ms/kare, 640x360); "apriltag" daha hassas ama ~15-30x yavaş
 # (1 CPU'da ~50-90 ms/kare: gecikme bütçesini yer). tools/arworker/selftest.py ile karşılaştır.
@@ -42,11 +43,15 @@ TAG_REFINE = os.environ.get("AR_TAG_REFINE", "subpix")
 # docs/RENDER_PROTOCOL.md). AR_RENDER_TIMEOUT_MS (40): render sunucusu bu sürede yanıtlamazsa son katman birkaç kare tutulur.
 # AR_RENDERER_FALLBACK=box: render sunucusu yokken/yetişemezken kutu çiz (varsayılan: araçsız düz video).
 RENDERER_SPEC = os.environ.get("AR_RENDERER", "box")
+# Dünyaya çapalama (docs/ANCHOR.md): AR_ANCHOR=1 + proxy'de AR_ANCHOR=1 (telemetri AU_IN ile gelir). Montaj: AR_MOUNT_FILE (anchor_calib.py çıktısı);
+# yoksa NOMİNAL montaj (kalibre edilmemiş: araç kayabilir) kullanılır ve uyarılır. Kapalıyken davranış değişmez.
+ANCHOR = os.environ.get("AR_ANCHOR", "0") == "1"
+MOUNT_FILE = os.environ.get("AR_MOUNT_FILE", os.path.join(HERE, "..", "..", "mount.json"))
 ENCODER_PREF = os.environ.get("AR_ENCODER", "auto")
 DECODER_PREF = os.environ.get("AR_DECODER", "auto")
 PROTO = 1
 T_HELLO, T_READY, T_AU_IN, T_AU_OUT, T_FORCE_KEY, T_NEED_KEY, T_SCENE = 1, 2, 3, 4, 5, 6, 7
-F_KEY, F_DISCONT, F_DROPPED = 1, 2, 4
+F_KEY, F_DISCONT, F_DROPPED, F_TEL = 1, 2, 4, 8
 MAX_FRAME = 16 << 20
 
 
@@ -195,6 +200,14 @@ class Session:
         self.K = self.dist = None
         self.det = None
         self.filt = PoseFilter()
+        self.live = None
+        if ANCHOR:
+            try:
+                self.live = LiveAnchor.from_file(MOUNT_FILE, log=self.log) if os.path.exists(MOUNT_FILE) else LiveAnchor(log=self.log)
+                if self.live.nominal:
+                    self.log(f"[worker] UYARI: {MOUNT_FILE} yok: NOMİNAL kamera montajı kullanılıyor (anchor_calib.py ile kalibre et)")
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[worker] çapa başlatılamadı ({type(e).__name__}: {e}); yalnızca görsel poz")
         self.prev = None
         self.t0 = None
 
@@ -268,7 +281,16 @@ class Session:
 
     def on_au(self, body):
         id_, ts, flags = struct.unpack(">IIB", body[:9])
-        au = body[9:]
+        tel = None
+        if flags & F_TEL:  # u16 uzunluk | telemetri JSON | AU
+            (tl,) = struct.unpack(">H", body[9:11])
+            try:
+                tel = json.loads(body[11:11 + tl])
+            except ValueError:
+                tel = None
+            au = body[11 + tl:]
+        else:
+            au = body[9:]
         t_start = time.perf_counter()
         pose = {"ok": False, "held": False, "tags": 0, "reproj_px": 0.0, "pos": [0, 0, 0], "rvec": [0, 0, 0]}
         if flags & F_DISCONT or self.dec is None:
@@ -307,9 +329,17 @@ class Session:
                 meas = (rv, tv, rp, len(used))
                 pose["tags"], pose["reproj_px"] = len(used), round(float(rp), 3)
         rv, tv, state = self.filt.update(t_sec, meas)
+        if self.live is not None:  # çapa: kilitliyse poz odometriden (marker yokken de sabit), değilse görsel
+            visual = (rv, tv) if rv is not None else None
+            rl, tl_, st, info = self.live.update(t_sec, meas, tel, visual)
+            pose["anchor"] = st
+            if info.get("age_vis_s") is not None:
+                pose["anchor_age_vis_s"] = round(float(info["age_vis_s"]), 2)
+            if rl is not None:
+                rv, tv, state = rl, tl_, "meas" if st == "anchored_vis" else "odo"
         t_pose = time.perf_counter()
         if rv is not None:
-            pose["ok"], pose["held"] = True, state != "meas"
+            pose["ok"], pose["held"] = True, state not in ("meas", "odo")
             pose["pos"] = [float(x) for x in pose_eval.cam_center(rv.reshape(3, 1), tv.reshape(3, 1))]
             pose["rvec"] = [float(x) for x in rv]
             img = self.renderer.draw(img, rv, tv, self.K, self.dist, self.scene)

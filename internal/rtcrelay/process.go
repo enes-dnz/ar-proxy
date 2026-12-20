@@ -8,6 +8,8 @@ package rtcrelay
 // DialWorker nil ise bu dosyadaki hiçbir şey çalışmaz: davranış P1 ile aynıdır.
 
 import (
+	"context"
+	"encoding/json"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"sky/tools/ar-proxy/internal/arworker"
+	"sky/tools/ar-proxy/internal/dronepose"
 	"sky/tools/ar-proxy/internal/latency"
 	"sky/tools/ar-proxy/internal/sei"
 )
@@ -44,6 +47,8 @@ type ProcStats struct {
 	PoseOK    atomic.Uint64
 	PoseHeld  atomic.Uint64
 	NoPose    atomic.Uint64
+	TelOK     atomic.Uint64   // kareye eşlenmiş drone durumu worker'a iletildi
+	TelMiss   atomic.Uint64   // alınamadı (zaman aşımı/hata): AU yine de telemetrisiz gönderildi
 	TotalMs   *latency.Series // worker içi toplam süre (decode+poz+render+encode)
 	RoundMs   *latency.Series // Submit -> çıkış (soket + kuyruk dahil)
 }
@@ -60,8 +65,14 @@ func (s *ProcStats) Snapshot() map[string]any {
 		"active_sessions": s.Active.Load(), "submitted": s.Submitted.Load(), "outputs": s.Outputs.Load(),
 		"queue_drop": s.QueueDrop.Load(), "fallbacks": s.Fallbacks.Load(), "need_key": s.NeedKey.Load(),
 		"pose_ok": s.PoseOK.Load(), "pose_held": s.PoseHeld.Load(), "no_pose": s.NoPose.Load(),
+		"telemetry_ok": s.TelOK.Load(), "telemetry_miss": s.TelMiss.Load(),
 		"worker_total_ms": s.TotalMs.Summary(), "submit_to_out_ms": s.RoundMs.Summary(),
 	}
+}
+
+// TelemetrySource GetSyncData(ts) benzeri: tsMono (SEI ts_mono_ns) anına eşlenmiş drone durumu.
+type TelemetrySource interface {
+	Get(ctx context.Context, tsMonoNs int64) (dronepose.Sample, time.Duration, error)
 }
 
 type stampRec struct {
@@ -84,6 +95,10 @@ type procState struct {
 	broken   bool // o an biriken AU'dan paket kaybı yüzünden güvenilmez
 	nextID   uint32
 	stamps   map[uint32]stampRec
+
+	telMu     sync.Mutex
+	telQ      chan telJob
+	telClosed bool
 
 	outMu   sync.Mutex // seq + WriteRTP: drone goroutine'i (pass) ile worker okuyucusu (active) çakışmasın
 	seq     uint16
@@ -194,13 +209,81 @@ func (p *procState) onAU(local *webrtc.TrackLocalStaticRTP, au []byte, ts uint32
 		}
 	}
 	p.mu.Unlock()
+	p.dispatch(telJob{cl: cl, id: id, ts: ts, key: key, discont: discont, au: au, tsMono: st.TsMonoNs, hasSEI: has})
+}
 
-	if cl.Submit(id, ts, key, discont, au) {
+// telJob worker'a gidecek AU (+ eşlenecek drone durumu isteği).
+type telJob struct {
+	cl      *arworker.Client
+	id, ts  uint32
+	key     bool
+	discont bool
+	au      []byte
+	tsMono  int64
+	hasSEI  bool
+}
+
+// dispatch AU'yu worker'a verir. Telemetri kaynağı varsa (dünyaya çapalama) önce kareye eşlenmiş drone durumu alınır; bu, drone RTP
+// goroutine'ini bloklamamak için ayrı bir sıralı goroutine'de yapılır (sıra korunur). Telemetri alınamazsa AU yine de gider.
+func (p *procState) dispatch(j telJob) {
+	if p.r.Telemetry == nil || !j.hasSEI {
+		p.submit(j, nil)
+		return
+	}
+	p.telMu.Lock()
+	if p.telClosed {
+		p.telMu.Unlock()
+		return
+	}
+	if p.telQ == nil {
+		p.telQ = make(chan telJob, 6)
+		go p.telLoop(p.telQ)
+	}
+	select {
+	case p.telQ <- j:
+		p.telMu.Unlock()
+	default:
+		p.telMu.Unlock()
+		p.submitFailed(j.id) // telemetri hattı yetişemedi: AU kaybı say
+	}
+}
+
+const telTimeout = 15 * time.Millisecond
+
+func (p *procState) telLoop(q chan telJob) {
+	for j := range q {
+		ctx, cancel := context.WithTimeout(context.Background(), telTimeout)
+		s, _, err := p.r.Telemetry.Get(ctx, j.tsMono)
+		cancel()
+		var tel []byte
+		if err == nil {
+			tel, err = json.Marshal(s)
+		}
+		if st := p.stats(); st != nil {
+			if err == nil {
+				st.TelOK.Add(1)
+			} else {
+				st.TelMiss.Add(1)
+			}
+		}
+		if err != nil {
+			tel = nil
+		}
+		p.submit(j, tel)
+	}
+}
+
+func (p *procState) submit(j telJob, tel []byte) {
+	if j.cl.SubmitTel(j.id, j.ts, j.key, j.discont, j.au, tel) {
 		if s := p.stats(); s != nil {
 			s.Submitted.Add(1)
 		}
 		return
 	}
+	p.submitFailed(j.id)
+}
+
+func (p *procState) submitFailed(id uint32) {
 	if s := p.stats(); s != nil {
 		s.QueueDrop.Add(1)
 	}
@@ -350,6 +433,14 @@ func (p *procState) keyframeRequested() bool {
 }
 
 func (p *procState) close() {
+	p.telMu.Lock()
+	if !p.telClosed {
+		p.telClosed = true
+		if p.telQ != nil {
+			close(p.telQ)
+		}
+	}
+	p.telMu.Unlock()
 	p.mu.Lock()
 	p.closed = true
 	cl := p.cl
