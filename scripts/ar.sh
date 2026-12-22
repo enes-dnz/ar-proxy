@@ -144,7 +144,7 @@ stop_unreal() {
 	win_alive unreal && tmux kill-window -t "$SESSION:unreal" 2>/dev/null
 	if unreal_running; then
 		pkill -f "UnrealEditor.*$(proj_name)" 2>/dev/null
-		for _ in $(seq 1 20); do unreal_running || break; sleep 0.5; done
+		for _ in $(seq 20); do unreal_running || break; sleep 0.5; done
 		unreal_running && pkill -9 -f "UnrealEditor.*$(proj_name)" 2>/dev/null
 	fi
 	return 0
@@ -349,7 +349,12 @@ start_unreal() {
 }
 
 # ---------------------------------------------------------------------------------------------------- 6) AP
-ap_running() { local d=${AR_AP_RUN_DIR:-/run/ar-proxy}; [[ -f $d/hostapd.pid ]] && kill -0 "$(cat "$d/hostapd.pid" 2>/dev/null)" 2>/dev/null; }
+ap_running() {
+	local d=${AR_AP_RUN_DIR:-/run/ar-proxy} pid
+	[[ -f $d/hostapd.pid ]] || return 1
+	pid=$(cat "$d/hostapd.pid" 2>/dev/null)
+	[[ -n $pid ]] && { kill -0 "$pid" 2>/dev/null || [[ -d /proc/$pid ]]; }
+}
 
 # --- drone Wi-Fi (DRONE_LINK=wifi): PC drone'un hotspot'una bağlanır; AP aynı karttan, aynı kanalda yayınlanır ---------------------
 sta_if() {
@@ -412,6 +417,28 @@ choose_ap_addr() { # drone ağıyla çakışmayan AP adresi (RALPH drone'u ağ g
 	die "çakışmasız AP adresi bulunamadı; AP_ADDR ver"
 }
 
+drone_gateway() {
+	local sta=$1 gw opt
+	gw=$(nmcli -g IP4.GATEWAY dev show "$sta" 2>/dev/null | head -1)
+	if [[ -n $gw && $gw != -- ]]; then echo "$gw"; return 0; fi
+	opt=$(nmcli -g DHCP4.OPTION dev show "$sta" 2>/dev/null | sed 's/ | /\n/g')
+	gw=$(awk -F' = ' '$1=="routers" {print $2; exit}' <<<"$opt" | awk '{print $1}')
+	[[ -z $gw ]] && gw=$(awk -F' = ' '$1=="dhcp_server_identifier" {print $2; exit}' <<<"$opt" | awk '{print $1}')
+	[[ -z $gw ]] && gw=$(ip -4 route show dev "$sta" 2>/dev/null | awk '/ via / {print $3; exit}')
+	[[ -n $gw ]] || return 1
+	echo "$gw"
+}
+
+pause_other_wifi() { # drone'a bağlıyken NM'nin ofis/ev Wi-Fi'ına geri atlamasını engelle
+	local type auto uuid name
+	while IFS=: read -r type auto uuid name; do
+		[[ $type == 802-11-wireless && $auto == yes && $name != ar-drone-* ]] || continue
+		if nmcli con modify uuid "$uuid" connection.autoconnect no >/dev/null 2>&1; then
+			echo "$uuid" >>"$RUN/paused-wifi"
+		fi
+	done < <(nmcli -t -f TYPE,AUTOCONNECT,UUID,NAME con show 2>/dev/null)
+}
+
 connect_drone() {
 	step "6/9 drone Wi-Fi"
 	command -v nmcli >/dev/null || die "nmcli yok (NetworkManager gerekli)"
@@ -428,6 +455,7 @@ connect_drone() {
 	prof="ar-drone-$ssid"
 	prev=$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: -v d="$sta" '$2==d {print $1; exit}')
 	[[ -n $prev && $prev != ar-drone-* ]] && echo "$prev" >"$RUN/prev-wifi"
+	pause_other_wifi
 	if ! nmcli -t -f NAME con show 2>/dev/null | grep -qx "$prof"; then
 		pass=${DRONE_PASS:-${AP_PASS:-Dyn@m1c5}}
 		nmcli con add type wifi ifname "$sta" con-name "$prof" ssid "$ssid" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$pass" \
@@ -448,9 +476,12 @@ connect_drone() {
 		sleep 1
 	done
 	[[ -n $addr ]] || die "'$ssid' bağlandı ama IP alınamadı (drone DHCP vermiyor mu?)"
-	gw=$(nmcli -g IP4.GATEWAY dev show "$sta" 2>/dev/null | head -1)
+	echo "DRONE_PROFILE='$prof'" >"$RUN/net.env" # bundan sonra bir hata olsa bile 'down' Wi-Fi'ı geri alabilsin
 	if [[ -z ${AR_DRONE:-} ]]; then
-		[[ -n $gw ]] || die "drone adresi (ağ geçidi) bulunamadı; DRONE_ADDR=ip:port ver"
+		gw=$(drone_gateway "$sta") || {
+			warn "DHCP seçenekleri: $(nmcli -g DHCP4.OPTION dev show "$sta" 2>/dev/null | tr '\n' ';')"
+			die "drone adresi bulunamadı (adres $addr). Elle ver: DRONE_ADDR=<drone-ip>:80 scripts/ar.sh up ... ; Wi-Fi'ı geri almak: scripts/ar.sh down"
+		}
 		AR_DRONE=$gw:$DRONE_PORT
 	fi
 	[[ ${PERSIST_DRONE:-0} == 1 ]] && save_conf DRONE_SSID "$ssid" # yalnızca bağlantı başarılı olunca (menü ya da --drone seçimi)
@@ -469,12 +500,19 @@ connect_drone() {
 	fi
 }
 
-restore_wifi() { # wifi modunda: drone profilini bırak, önceki internet Wi-Fi'ına dön
-	[[ -f $RUN/net.env ]] || return 0
+restore_wifi() { # wifi modunda: drone profilini bırak, duraklatılan profilleri aç, önceki Wi-Fi'a dön
+	[[ -f $RUN/net.env || -f $RUN/paused-wifi || -f $RUN/prev-wifi ]] || return 0
 	# shellcheck disable=SC1091
-	source "$RUN/net.env"
+	[[ -f $RUN/net.env ]] && source "$RUN/net.env"
 	command -v nmcli >/dev/null || return 0
 	[[ -n ${DRONE_PROFILE:-} ]] && nmcli con down id "$DRONE_PROFILE" >/dev/null 2>&1
+	if [[ -f $RUN/paused-wifi ]]; then
+		local u
+		while read -r u; do
+			[[ -n $u ]] && nmcli con modify uuid "$u" connection.autoconnect yes >/dev/null 2>&1
+		done < <(sort -u "$RUN/paused-wifi")
+		rm -f "$RUN/paused-wifi"
+	fi
 	if [[ -f $RUN/prev-wifi ]]; then
 		local prev
 		prev=$(cat "$RUN/prev-wifi")
@@ -491,6 +529,39 @@ load_net_state() { # connect_drone başka bir çalıştırmada yapıldıysa STA 
 	source "$RUN/net.env"
 	[[ -n $keep ]] && AR_DRONE=$keep
 	return 0
+}
+
+setup_ralph_redirect() { # RALPH sabit 10.0.2.100'e gider; ap0 farklı alt ağdaysa yerel proxy portuna yönlendir
+	local dst=${RALPH_DRONE_IP:-10.0.2.100} port=${AR_LISTEN##*:} ap_ip
+	[[ $port =~ ^[0-9]+$ ]] || port=80
+	ap_ip=$(ip -4 -o addr show dev "$AP_IF" 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4; exit}')
+	[[ -n $ap_ip && $ap_ip != "$dst" ]] || return 0
+	command -v iptables >/dev/null || { warn "iptables yok; RALPH yönlendirmesi ($dst:$port -> :$port) eklenemedi"; return 0; }
+	need_sudo
+	if ! sudo iptables -t nat -C PREROUTING -i "$AP_IF" -d "$dst" -p tcp --dport "$port" -j REDIRECT --to-ports "$port" 2>/dev/null; then
+		sudo iptables -t nat -A PREROUTING -i "$AP_IF" -d "$dst" -p tcp --dport "$port" -j REDIRECT --to-ports "$port" || die "iptables REDIRECT kuralı eklenemedi"
+	fi
+	{
+		echo "REDIR_IF='$AP_IF'"
+		echo "REDIR_DST='$dst'"
+		echo "REDIR_PORT='$port'"
+	} >"$RUN/redirect.env"
+	ok "RALPH yönlendirmesi aktif: $AP_IF ($dst:$port -> :$port)"
+}
+
+clear_ralph_redirect() {
+	[[ -f $RUN/redirect.env ]] || return 0
+	local REDIR_IF="" REDIR_DST="" REDIR_PORT=""
+	# shellcheck disable=SC1091
+	source "$RUN/redirect.env"
+	if [[ -n $REDIR_IF && -n $REDIR_DST && -n $REDIR_PORT ]] && command -v iptables >/dev/null; then
+		need_sudo
+		while sudo iptables -t nat -C PREROUTING -i "$REDIR_IF" -d "$REDIR_DST" -p tcp --dport "$REDIR_PORT" -j REDIRECT --to-ports "$REDIR_PORT" 2>/dev/null; do
+			sudo iptables -t nat -D PREROUTING -i "$REDIR_IF" -d "$REDIR_DST" -p tcp --dport "$REDIR_PORT" -j REDIRECT --to-ports "$REDIR_PORT" || break
+		done
+		ok "RALPH yönlendirmesi temizlendi ($REDIR_IF $REDIR_DST:$REDIR_PORT)"
+	fi
+	rm -f "$RUN/redirect.env"
 }
 
 start_ap() {
@@ -514,6 +585,7 @@ start_ap() {
 		need_sudo
 		"$AP_UP" || die "AP açılamadı (scripts/ap-up.sh çıktısına bak)"
 	fi
+	setup_ralph_redirect
 	local dh=${AR_DRONE%:*}
 	if ping -c1 -W2 "$dh" >/dev/null 2>&1; then ok "drone erişilebilir: $dh"; else warn "drone ($dh) ping'e yanıt vermiyor: bağlantı/IP kontrol et. Proxy yine de başlatılıyor."; fi
 }
@@ -589,6 +661,7 @@ cmd_down() {
 	tmux has-session -t "$SESSION" 2>/dev/null && tmux kill-session -t "$SESSION" && ok "tmux oturumu kapandı"
 	if [[ -f $UE_PROJECT ]]; then stop_unreal; fi
 	rm -f "$WORKER_SOCK"
+	clear_ralph_redirect
 	if ap_running; then
 		need_sudo
 		if [[ $DRONE_LINK == wifi ]]; then NO_RESTORE_STA=1 "$AP_DOWN" --quiet && ok "AP kapandı"; else "$AP_DOWN" && ok "AP kapandı, wifi geri alınıyor"; fi
